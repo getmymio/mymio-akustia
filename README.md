@@ -10,6 +10,12 @@ Akustia is a local music and vocal workspace for Mymio. Make a track from a prom
 
 Use the current compatibility bundle if you installed Mymio through an earlier Akustia release. It includes the shared audio tools and recognizes level-prepared recordings from My Voices. Leave the optional OmniVoice download unchecked if you are setting up Mymio for Akustia alone.
 
+## Languages
+
+Use **Interface language** to choose English, Polski, Deutsch, Français, Italiano, Svenska or Español. **Automatic** follows your browser’s first supported language. Akustia remembers your choice in that browser.
+
+Use **Singing language** to select the language for a new song or generated vocal. **Automatic** lets the model infer the language from your instructions or lyrics. The same model files cover all seven languages. An uploaded guide or original vocal keeps its words and timing. If Akustia asks you to update Mymio to select a singing language, use the current compatibility bundle from the release.
+
 ## Create
 
 | Task | What to provide | What you can download |

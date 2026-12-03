@@ -53,7 +53,7 @@ class TestEngines:
                 raise InterruptedError()
 
     def music(self, spec, target, report, stop):
-        self.calls.append(("music", spec["instrumental"]))
+        self.calls.append(("music", spec["instrumental"], spec.get("language")))
         note(target, 1.25)
 
     def separate(self, source, directory, report, stop):
@@ -192,14 +192,17 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     @unittest.skipUnless(FFMPEG, "requires FFmpeg")
     async def test_generated_music_and_both_vocal_paths(self):
         self.assertEqual(self.runtime.catalog()["min_duration"], 10)
+        with self.assertRaisesRegex(ValueError, "supported singing language"):
+            await self.runtime.submit({"kind": "music", "prompt": "Acoustic", "language": "Polish"})
         with self.assertRaisesRegex(ValueError, "between 10 and 180"):
             await self.runtime.submit({"kind": "music", "prompt": "Acoustic", "duration": 6})
         original = await self.runtime.submit({"kind": "music", "lyrics": "Sing clearly.", "duration": 10})
         self.assertEqual([item["name"] for item in (
             await self.job_finished(original["id"], "completed"))["artifacts"]], ["mix.wav"])
         self.assertEqual(sound._frames(self.runtime.asset(original["id"], "mix.wav")), 10 * sound.RATE)
-        generated = await self.runtime.submit({"kind": "vocals", "lyrics": "Sing clearly.", "duration": 11})
+        generated = await self.runtime.submit({"kind": "vocals", "lyrics": "Pójdę za tobą", "duration": 11, "language": "pl"})
         assets = (await self.job_finished(generated["id"], "completed"))["artifacts"]
+        self.assertIn(("music", False, "pl"), self.runtime.engines.calls)
         self.assertEqual({item["name"] for item in assets}, {"mix.wav", "vocals.wav", "backing.wav", "guide.wav"})
         for item in assets:
             self.assertEqual(sound._frames(self.runtime.asset(generated["id"], item["name"])), 11 * sound.RATE)

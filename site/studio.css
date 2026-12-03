@@ -36,8 +36,10 @@ a { color: var(--accent); text-underline-offset: 0.22em; }
 }
 .back { text-decoration: none; color: var(--muted); font-size: 0.91rem; }
 .back:hover { color: var(--text); }
-.back span { color: var(--accent); margin-right: 5px; }
+.back .back-arrow { color: var(--accent); margin-right: 5px; }
 .header-spacer { flex: 1; }
+.interface-language { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 0.82rem; }
+.interface-language select { width: auto; margin: 0; padding: 5px 8px; }
 .connection { color: var(--muted); font-size: 0.84rem; display: flex; align-items: center; gap: 7px; }
 .connection::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
 .connection.online::before { background: var(--good); }
@@ -81,6 +83,8 @@ a { color: var(--accent); text-underline-offset: 0.22em; }
 .composer-header p { margin-top: 4px; }
 #render-form .upload-limit { margin-top: 5px; }
 #lyrics-help { font-weight: 400; }
+.vocal-language { max-width: 300px; }
+.vocal-language .input-note { display: block; margin-top: 5px; font-weight: 400; }
 #render-form { display: flex; flex-direction: column; gap: 18px; }
 
 label, legend, .input-label { color: var(--text); font-size: 0.88rem; font-weight: 600; }
@@ -238,6 +242,7 @@ dialog::backdrop { background: rgb(0 0 0 / 66%); }
 
 @media (max-width: 850px) {
   .work-grid { grid-template-columns: minmax(0, 1fr); }
+  .header-inner { flex-wrap: wrap; }
 }
 @media (max-width: 480px) {
   .header-inner, .tabs { gap: 9px; }

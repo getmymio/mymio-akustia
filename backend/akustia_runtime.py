@@ -21,7 +21,7 @@ import time
 from uuid import uuid4
 import wave
 
-from .adapters import Engines
+from .adapters import Engines, VOCAL_LANGUAGES
 
 
 RATE = 48000
@@ -340,6 +340,9 @@ class Runtime:
             raise ValueError("Choose a designed voice or one from My Voices.")
         if spec.get("device", "auto") not in DEVICES:
             raise ValueError("Choose a supported processing device.")
+        language = spec.get("language", "auto")
+        if not isinstance(language, str) or (language != "auto" and language not in VOCAL_LANGUAGES):
+            raise ValueError("Choose Auto or a supported singing language.")
         if not self.ffmpeg:
             raise RuntimeError("FFmpeg is unavailable. Install the Mymio audio tools and reopen Akustia.")
         if any((reference, spec.get("source_id"), spec.get("replacement_id"), voice == "profile")) and spec.get("rights_confirmed") is not True:

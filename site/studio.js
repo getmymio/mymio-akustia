@@ -1,28 +1,25 @@
-import { attachQueue, request } from './jobs.js';
+import { attachQueue, localizeRequestError, request } from './jobs.js';
+import { applyStaticTranslations, getLanguage, getLanguagePreference, setLanguagePreference, t, LANGUAGES } from './locale.js';
 
 const byId = id => document.getElementById(id);
 const form = byId('render-form');
 const tabs = [...document.querySelectorAll('[data-kind]')];
 const workflows = {
   music: {
-    title: 'Create a track',
-    description: 'Describe the sound you want and choose an instrumental or a song.',
-    action: 'Generate music',
+    title: 'musicHeading', description: 'musicDescription', action: 'generateMusic',
   },
   vocals: {
-    title: 'Create a vocal track',
-    description: 'Design a singer or use a saved voice. You can also convert an existing vocal guide.',
-    action: 'Generate vocals',
+    title: 'vocalsHeading', description: 'vocalsDescription', action: 'generateVocals',
   },
   replace: {
-    title: 'Replace vocals in a track',
-    description: 'Keep the backing track and replace the original singer with a saved voice or a new vocal file.',
-    action: 'Replace vocals',
+    title: 'replaceHeading', description: 'replaceDescription', action: 'replaceVocals',
   },
 };
 const engineNames = { 'ace-step': 'ACE-Step', demucs: 'Demucs', 'seed-vc': 'Seed-VC' };
 const referenceSelect = byId('reference');
 const profileSelect = byId('profile');
+const vocalLanguage = byId('vocal-language');
+const vocalLanguageKey = 'mymio.akustia.vocal-language';
 const uploaded = new WeakMap();
 const drafts = {
   music: { prompt: '', lyrics: '', duration: '30', seed: '' },
@@ -33,17 +30,55 @@ let profileSignature;
 let kind = 'music';
 let online = false;
 let submitting = false;
+let activeStatus;
+let requestedLanguage = getVocalPreference();
 
-function status(message, error = false) {
+function renderStatus() {
   const element = byId('form-status');
-  element.textContent = message;
+  const message = activeStatus?.detail ? localizeRequestError(activeStatus.detail) :
+    activeStatus?.key ? t(activeStatus.key, activeStatus.params) : '';
+  if (element.textContent !== message) element.textContent = message;
   element.hidden = !message;
-  element.classList.toggle('error', error);
+  element.classList.toggle('error', Boolean(activeStatus?.error));
+}
+
+function status(key, params = {}, error = false) {
+  activeStatus = { key, params, error };
+  renderStatus();
+}
+
+function reportError(error) {
+  if (error instanceof FormError) {
+    status(error.key, error.params, true);
+  } else {
+    activeStatus = { detail: error, error: true };
+    renderStatus();
+  }
+}
+
+class FormError extends Error {
+  constructor(key, params = {}) {
+    super(t(key, params));
+    this.key = key;
+    this.params = params;
+  }
 }
 
 function formatBytes(bytes) {
-  if (bytes >= 1024 ** 3) return (bytes / 1024 ** 3).toFixed(1) + ' GB';
-  return Math.max(1, Math.round(bytes / 1024 ** 2)) + ' MB';
+  const large = bytes >= 1024 ** 3;
+  return new Intl.NumberFormat(getLanguage(), {
+    style: 'unit', unit: large ? 'gigabyte' : 'megabyte', maximumFractionDigits: large ? 1 : 0,
+  }).format(large ? bytes / 1024 ** 3 : Math.max(1, bytes / 1024 ** 2));
+}
+
+function vocalLanguages() {
+  return Array.isArray(catalog?.vocal_languages) ? catalog.vocal_languages.filter(code => Object.hasOwn(LANGUAGES, code)) : [];
+}
+
+function getVocalPreference() {
+  let saved;
+  try { saved = localStorage.getItem(vocalLanguageKey); } catch { /* Browser storage is optional. */ }
+  return saved && Object.hasOwn(LANGUAGES, saved) ? saved : 'auto';
 }
 
 function currentWork() {
@@ -74,6 +109,8 @@ function updateForm() {
   const current = currentWork();
   const isMusic = kind === 'music';
   const isReplace = kind === 'replace';
+  const makesSinging = current.generates && !current.instrumental;
+  const availableLanguages = vocalLanguages();
   byId('music-choice').hidden = !isMusic;
   byId('track-source').hidden = !isReplace;
   byId('voice-choice').hidden = isMusic;
@@ -83,30 +120,35 @@ function updateForm() {
   byId('guide-block').hidden = kind !== 'vocals' || !current.profile;
   byId('replacement-block').hidden = !isReplace || current.profile;
   byId('prompt-field').hidden = !current.generates;
-  byId('lyrics-field').hidden = !current.generates || current.instrumental === true;
+  byId('lyrics-field').hidden = !makesSinging;
+  byId('vocal-language-field').hidden = !makesSinging;
+  vocalLanguage.disabled = submitting || !availableLanguages.length;
+  for (const option of vocalLanguage.options) {
+    option.disabled = option.value !== 'auto' && !availableLanguages.includes(option.value);
+  }
+  vocalLanguage.value = availableLanguages.includes(requestedLanguage) ? requestedLanguage : 'auto';
+  byId('vocal-language-help').textContent = t(catalog && !availableLanguages.length ? 'upgradeVocalLanguages' : 'vocalLanguageHelp');
   byId('duration-field').hidden = !current.generates;
   byId('seed-settings').hidden = !current.generates;
   byId('mix-settings').hidden = !isReplace;
   byId('advanced').hidden = !isReplace && !current.generates;
   byId('rights-field').hidden = !current.rights;
-  byId('prompt-label').textContent = isMusic ? 'Describe your track' : 'Describe the vocal performance';
-  byId('prompt').placeholder = isMusic
-    ? 'Slow, warm synths with a steady beat and a soft bass line'
-    : 'A soft alto with an intimate delivery and an unhurried melody';
-  byId('workflow-heading').textContent = workflows[kind].title;
-  byId('workflow-description').textContent = workflows[kind].description;
+  byId('prompt-label').textContent = t(isMusic ? 'describeTrack' : 'describePerformance');
+  byId('prompt').placeholder = t(isMusic ? 'musicPlaceholder' : 'vocalsPlaceholder');
+  byId('workflow-heading').textContent = t(workflows[kind].title);
+  byId('workflow-description').textContent = t(workflows[kind].description);
 
   const missing = catalog ? current.needed.filter(id => !catalog.engines?.[id]?.ready) : [];
-  const names = missing.map(id => catalog.engines?.[id]?.label || engineNames[id]);
+  const names = missing.map(id => engineNames[id]);
   const audioToolsMissing = catalog?.ffmpeg_available === false;
   const requirement = audioToolsMissing
-    ? 'Mymio’s audio tools are missing. Repair the Mymio installation to continue.'
-    : names.length ? 'Set up ' + names.join(', ') + ' to use this workflow.' : '';
+    ? t('missingAudioTools')
+    : names.length ? t('enginesNeeded', { models: new Intl.ListFormat(getLanguage()).format(names) }) : '';
   byId('requirements').hidden = !requirement;
   byId('requirement-message').textContent = requirement;
   byId('requirements').querySelector('button').hidden = !missing.length;
   byId('render').disabled = submitting || !online || !catalog || audioToolsMissing || missing.length > 0;
-  byId('render').textContent = submitting ? 'Preparing render…' : workflows[kind].action;
+  byId('render').textContent = t(submitting ? 'preparingRender' : workflows[kind].action);
 }
 
 function selectWorkflow(next, focus = false) {
@@ -132,24 +174,58 @@ function selectWorkflow(next, focus = false) {
   updateForm();
 }
 
-function refreshReferences(reset = false) {
+function referenceLanguage(code) {
+  if (!code) return '';
+  try { return new Intl.DisplayNames([getLanguage()], { type: 'language' }).of(code) || code; } catch { return code; }
+}
+
+function refreshReferences(reset = false, preserveEmpty = false) {
   const profile = catalog?.profiles?.find(record => record.id === profileSelect.value);
   const options = Array.isArray(profile?.samples) ? profile.samples : [];
   const previous = reset ? '' : referenceSelect.value;
-  referenceSelect.replaceChildren(new Option(options.length ? 'Choose a reference' : 'No reference takes available', ''));
+  referenceSelect.replaceChildren(new Option(t(options.length ? 'chooseReference' : 'noReferences'), ''));
+  const seconds = new Intl.NumberFormat(getLanguage(), {
+    style: 'unit', unit: 'second', minimumFractionDigits: 1, maximumFractionDigits: 1,
+  });
   for (const option of options) {
     const details = [
-      option.label || 'Recorded take',
-      option.duration > 0 ? Number(option.duration).toFixed(1) + ' s' : '',
-      option.language || '',
+      option.label === 'Primary recording' ? t('primaryRecording') : option.label || t('recordedTake'),
+      option.duration > 0 ? seconds.format(option.duration) : '',
+      referenceLanguage(option.language),
     ].filter(Boolean);
     referenceSelect.add(new Option(details.join(' · '), option.id));
   }
-  referenceSelect.value = options.some(option => option.id === previous) ? previous : options[0]?.id ?? '';
+  referenceSelect.value = (preserveEmpty && !previous) || options.some(option => option.id === previous)
+    ? previous : options[0]?.id ?? '';
   referenceSelect.disabled = !options.length;
   byId('profile-help').textContent = profile && !options.length
-    ? 'This voice has no usable take. Add a recording in My Voices or choose another profile.'
-    : 'Choose a saved recording for the singer’s sound. Akustia uses the recording locally.';
+    ? t('noUsableTake') : t('profileHelp');
+}
+
+function renderUploadLimits() {
+  if (!(catalog?.max_upload_duration > 0 && catalog.upload_limit > 0)) return;
+  const minutes = catalog.max_upload_duration % 60 === 0;
+  const duration = new Intl.NumberFormat(getLanguage(), {
+    style: 'unit', unit: minutes ? 'minute' : 'second', unitDisplay: 'long',
+  }).format(minutes ? catalog.max_upload_duration / 60 : catalog.max_upload_duration);
+  for (const hint of form.querySelectorAll('.upload-limit')) {
+    hint.textContent = t('uploadLimits', { duration, size: formatBytes(catalog.upload_limit) });
+  }
+}
+
+function refreshProfiles(preserveEmpty = false) {
+  const profiles = Array.isArray(catalog?.profiles) ? catalog.profiles : [];
+  const previousProfile = profileSelect.value;
+  const previousReference = referenceSelect.value;
+  profileSelect.replaceChildren(new Option(t(profiles.length ? 'chooseProfile' : 'noProfiles'), ''));
+  for (const profile of profiles) profileSelect.add(new Option(profile.name, profile.id));
+  profileSelect.value = profiles.some(profile => profile.id === previousProfile) ? previousProfile : '';
+  refreshReferences(false, preserveEmpty);
+  if (currentWork().profile && previousReference &&
+      (profileSelect.value !== previousProfile || referenceSelect.value !== previousReference)) {
+    byId('rights').checked = false;
+    status('referenceChanged');
+  }
 }
 
 function updateCatalog(info, connected) {
@@ -158,28 +234,11 @@ function updateCatalog(info, connected) {
     catalog = info;
     if (Number.isFinite(catalog.min_duration)) byId('duration').min = catalog.min_duration;
     if (Number.isFinite(catalog.max_duration)) byId('duration').max = catalog.max_duration;
-    if (catalog.max_upload_duration > 0 && catalog.upload_limit > 0) {
-      const time = catalog.max_upload_duration % 60 === 0
-        ? (catalog.max_upload_duration / 60) + ' minutes'
-        : catalog.max_upload_duration + ' seconds';
-      for (const hint of form.querySelectorAll('.upload-limit')) {
-        hint.textContent = 'Up to ' + time + ' and ' + formatBytes(catalog.upload_limit) + '.';
-      }
-    }
-    const profiles = Array.isArray(catalog.profiles) ? catalog.profiles : [];
-    const signature = JSON.stringify(profiles);
+    renderUploadLimits();
+    const signature = JSON.stringify(catalog.profiles);
     if (signature !== profileSignature) {
       profileSignature = signature;
-      const previousProfile = profileSelect.value;
-      const previousReference = referenceSelect.value;
-      profileSelect.replaceChildren(new Option(profiles.length ? 'Choose a profile' : 'No saved voices', ''));
-      for (const profile of profiles) profileSelect.add(new Option(profile.name, profile.id));
-      profileSelect.value = profiles.some(profile => profile.id === previousProfile) ? previousProfile : '';
-      refreshReferences();
-      if (currentWork().profile && previousReference && (profileSelect.value !== previousProfile || referenceSelect.value !== previousReference)) {
-        byId('rights').checked = false;
-        status('Your selected reference changed. Review the recording and confirm permission again.');
-      }
+      refreshProfiles();
     }
   }
   updateForm();
@@ -215,14 +274,14 @@ function readJob(current) {
   const lyrics = byId('lyrics').value.trim();
   const allow = byId('rights').checked;
   if (current.profile && (!profileSelect.value || !referenceSelect.value)) {
-    throw new Error('Choose a voice profile and a reference take. You can add a recording in My Voices.');
+    throw new FormError('chooseVoice');
   }
-  if (kind === 'replace' && !current.source) throw new Error('Choose the original track.');
-  if (kind === 'replace' && !current.profile && !current.replacement) throw new Error('Choose the new vocal file.');
-  if (current.rights && !allow) throw new Error('Confirm that you have permission to use the recording or voice.');
+  if (kind === 'replace' && !current.source) throw new FormError('chooseOriginal');
+  if (kind === 'replace' && !current.profile && !current.replacement) throw new FormError('chooseReplacement');
+  if (current.rights && !allow) throw new FormError('confirmRights');
   for (const file of [current.source, current.replacement].filter(Boolean)) {
     if (catalog.upload_limit > 0 && file.size > catalog.upload_limit) {
-      throw new Error(file.name + ' is larger than the ' + formatBytes(catalog.upload_limit) + ' upload limit.');
+      throw new FormError('fileLimit', { file: file.name, size: formatBytes(catalog.upload_limit) });
     }
   }
   const body = { kind };
@@ -235,22 +294,25 @@ function readJob(current) {
   if (current.generates) {
     const duration = byId('duration');
     if (!Number.isInteger(duration.valueAsNumber) || !duration.validity.valid) {
-      throw new Error('Choose a length from ' + duration.min + ' to ' + duration.max + ' seconds.');
+      throw new FormError('invalidLength', { min: duration.min, max: duration.max });
     }
-    if (!prompt && (!lyrics || current.instrumental)) throw new Error('Describe the sound you want.');
+    if (!prompt && (!lyrics || current.instrumental)) throw new FormError('describeSound');
     if (prompt) body.prompt = prompt;
     body.duration = duration.valueAsNumber;
     body.instrumental = current.instrumental === true;
-    if (!current.instrumental && lyrics) body.lyrics = lyrics;
+    if (!current.instrumental) {
+      if (lyrics) body.lyrics = lyrics;
+      if (vocalLanguages().includes(vocalLanguage.value)) body.language = vocalLanguage.value;
+    }
     if (byId('seed').value) {
-      if (!byId('seed').validity.valid) throw new Error('Enter a whole seed number from 0 to 2147483647.');
+      if (!byId('seed').validity.valid) throw new FormError('seedRange', { min: 0, max: 2147483647 });
       body.seed = byId('seed').valueAsNumber;
     }
   }
   if (kind === 'replace') {
     for (const [input, field] of [['vocal-gain', 'vocal_gain_db'], ['backing-gain', 'backing_gain_db']]) {
       const value = byId(input);
-      if (!value.validity.valid) throw new Error('Set the mix levels between −30 and +12 dB.');
+      if (!value.validity.valid) throw new FormError('mixRange');
       body[field] = value.value === '' ? 0 : value.valueAsNumber;
     }
   }
@@ -265,27 +327,27 @@ form.addEventListener('submit', async event => {
   try {
     body = readJob(current);
   } catch (error) {
-    status(error.message, true);
+    reportError(error);
     return;
   }
   submitting = true;
   updateForm();
   let submittingJob = false;
   try {
-    if (current.source || current.replacement) status('Staging the audio on this computer…');
+    if (current.source || current.replacement) status('stagingAudio');
     if (current.source) body.source_id = await upload(current.source);
     if (current.replacement) body.replacement_id = await upload(current.replacement);
     submittingJob = true;
     await request('/jobs', { method: 'POST', body });
-    status('Added to the render queue.');
+    status('queuedRender');
     await queue.refresh();
   } catch (error) {
     if (submittingJob && error.status === 404 && (current.source || current.replacement)) {
       if (current.source) uploaded.delete(current.source);
       if (current.replacement) uploaded.delete(current.replacement);
-      status('The staged audio is no longer available. Submit again to upload the selected files.', true);
+      status('missingStagedAudio', {}, true);
     } else {
-      status(error.message, true);
+      reportError(error);
     }
   } finally {
     submitting = false;
@@ -315,6 +377,10 @@ profileSelect.addEventListener('change', () => {
   refreshReferences(true);
 });
 referenceSelect.addEventListener('change', () => { byId('rights').checked = false; });
+vocalLanguage.addEventListener('change', () => {
+  requestedLanguage = vocalLanguage.value;
+  try { localStorage.setItem(vocalLanguageKey, requestedLanguage); } catch { /* Apply the selection for this session. */ }
+});
 filePreview('guide-file', 'guide-player');
 filePreview('source-file', 'source-player');
 filePreview('replacement-file', 'replacement-player');
@@ -324,4 +390,23 @@ document.addEventListener('play', event => {
 }, true);
 
 const queue = attachQueue(updateCatalog);
+
+function localizeWorkspace() {
+  applyStaticTranslations();
+  refreshProfiles(true);
+  renderUploadLimits();
+  updateForm();
+  renderStatus();
+  queue.localize();
+}
+
+const interfaceLanguage = byId('interface-language');
+interfaceLanguage.addEventListener('change', () => {
+  setLanguagePreference(interfaceLanguage.value);
+  localizeWorkspace();
+});
+window.addEventListener('languagechange', () => {
+  if (getLanguagePreference() === 'auto') localizeWorkspace();
+});
+localizeWorkspace();
 void queue.refresh();

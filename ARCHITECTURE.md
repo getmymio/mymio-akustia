@@ -44,9 +44,9 @@ Use private runtime environments for model code. Reuse the existing FFmpeg binar
 
 | Endpoint | Responsibility |
 | --- | --- |
-| `GET /api/akustia/catalog` | Report local model readiness, upload limits and available My Voices takes. |
+| `GET /api/akustia/catalog` | Report local model readiness, upload limits, supported singing language codes and available My Voices takes. |
 | `POST /api/akustia/uploads` | Validate and stage an audio file. |
-| `GET /api/akustia/jobs` and `POST /api/akustia/jobs` | Read history and queue a render. |
+| `GET /api/akustia/jobs` and `POST /api/akustia/jobs` | Read history and queue a render. The optional `language` field applies to generated singing only. Omit it or pass `auto` for model detection. |
 | `POST /api/akustia/engines/{engine}/setup` | Download the selected runtime and weights in the local queue. |
 | `POST /api/akustia/jobs/{id}/cancel` | Signal the worker to stop queued or active work. |
 | `GET /api/akustia/jobs/{id}/assets/{name}` | Preview or download an artifact from a completed job. |

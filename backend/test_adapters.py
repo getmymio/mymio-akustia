@@ -47,17 +47,23 @@ class AdapterTests(unittest.TestCase):
         pass
 
     def test_music_with_lyrics_keeps_words_and_seed_in_the_planned_performance(self):
+        samples = {
+            "en": "I'll follow you", "pl": "Pójdę za tobą", "de": "Ich folge dir", "fr": "Je te suivrai",
+            "it": "Ti seguirò", "sv": "Jag följer dig", "es": "Te seguiré",
+        }
         with patch.object(self.engines, "_require"), patch.object(adapters, "_run") as process:
             def native(command, **kwargs):
                 request_path = Path(command[-1])
                 request = json.loads(request_path.read_text(encoding="utf-8"))
-                self.assertEqual(request["lyrics"], "Pójdę za tobą")
+                self.assertEqual(request["lyrics"], lyrics)
+                self.assertEqual(request["vocal_language"], language)
                 self.assertEqual(request["seed"], 42)
-                self.assertTrue(request["caption"])
+                self.assertEqual(request["caption"], "Acoustic guitar")
                 self.assertEqual(request["output_format"], "wav16")
                 self.assertEqual(kwargs["env"]["GGML_BACKEND"], "CPU")
                 if Path(command[0]).stem == "ace-lm":
-                    plan = {"lyrics": "Replace those words", "duration": 45, "audio_codes": "500,200"}
+                    plan = {"lyrics": "Replace those words", "duration": 45, "audio_codes": "500,200",
+                            "vocal_language": "unknown"}
                     request_path.with_name("request0.json").write_text(json.dumps(plan), encoding="utf-8")
                 else:
                     self.assertEqual(request["duration"], 30)
@@ -65,10 +71,14 @@ class AdapterTests(unittest.TestCase):
                     music_fixture(request_path.with_name("request00.wav"))
 
             process.side_effect = native
-            target = self.home / "render" / "out.wav"
-            self.engines.music({"lyrics": "Pójdę za tobą", "seed": 42}, target, self.report, self.stop)
-            self.assertTrue(target.is_file())
-            self.assertEqual(process.call_count, 2)
+            for language, lyrics in samples.items():
+                with self.subTest(language=language):
+                    process.reset_mock()
+                    target = self.home / "render" / f"{language}.wav"
+                    self.engines.music({"lyrics": lyrics, "seed": 42, "language": language, "prompt": "Acoustic guitar"},
+                                       target, self.report, self.stop)
+                    self.assertTrue(target.is_file())
+                    self.assertEqual(process.call_count, 2)
 
     def test_song_without_lyrics_passes_planned_request_to_synth(self):
         with patch.object(self.engines, "_require"), patch.object(adapters, "_run") as process:
@@ -77,23 +87,45 @@ class AdapterTests(unittest.TestCase):
                 request = json.loads(request_path.read_text(encoding="utf-8"))
                 if Path(command[0]).stem == "ace-lm":
                     self.assertEqual(request["lm_mode"], "generate")
-                    self.assertEqual(request["vocal_language"], "")
-                    planned = {"lyrics":"Hello", "duration":26.24, "caption":"Unrelated", "audio_codes":"10,20", "bpm":120,
+                    self.assertEqual(request["vocal_language"], "pl" if language == "pl" else "")
+                    self.assertEqual(request["caption"], "Acoustic guitar\nWrite all sung lyrics in Polish."
+                                     if language == "pl" else "Acoustic guitar")
+                    planned = {"lyrics": lyrics, "duration":26.24, "caption":"Unrelated", "audio_codes":"10,20", "bpm":120,
                                "vocal_language":"en"}
                     request_path.with_name("request0.json").write_text(json.dumps(planned), encoding="utf-8")
                 else:
                     self.assertEqual(request_path.name, "request0.json")
                     self.assertEqual(request["caption"], "Acoustic guitar")
                     self.assertEqual(request["duration"], 20)
-                    self.assertEqual(request["lyrics"], "Hello")
-                    self.assertEqual(request["vocal_language"], "en")
+                    self.assertEqual(request["lyrics"], lyrics)
+                    self.assertEqual(request["vocal_language"], "pl" if language == "pl" else "en")
                     self.assertEqual(request["bpm"], 120)
                     self.assertEqual(request["audio_codes"], "10,20")
                     music_fixture(request_path.with_name("request00.wav"))
 
             process.side_effect = native
-            self.engines.music({"prompt": "Acoustic guitar", "duration": 12}, self.home / "render.wav", self.report, self.stop)
-            self.assertEqual(process.call_count, 2)
+            for language, lyrics in [(None, "Hello"), ("auto", "Hello"), ("pl", "Cześć")]:
+                with self.subTest(language=language):
+                    process.reset_mock()
+                    spec = {"prompt": "Acoustic guitar", "duration": 12}
+                    if language:
+                        spec["language"] = language
+                    self.engines.music(spec, self.home / f"{language}.wav", self.report, self.stop)
+                    self.assertEqual(process.call_count, 2)
+
+    def test_instrumental_does_not_send_a_singing_language(self):
+        with patch.object(self.engines, "_require"), patch.object(adapters, "_run") as process:
+            def native(command, **_kwargs):
+                self.assertEqual(Path(command[0]).stem, "ace-synth")
+                request_path = Path(command[-1])
+                request = json.loads(request_path.read_text(encoding="utf-8"))
+                self.assertEqual(request["lyrics"], "[Instrumental]")
+                self.assertEqual(request["vocal_language"], "unknown")
+                music_fixture(request_path.with_name("request0.wav"))
+
+            process.side_effect = native
+            self.engines.music({"instrumental": True, "language": "pl"}, self.home / "render.wav", self.report, self.stop)
+            self.assertEqual(process.call_count, 1)
 
     def test_distorted_music_is_rejected_before_publication(self):
         with patch.object(self.engines, "_require"), patch.object(adapters, "_run") as process:

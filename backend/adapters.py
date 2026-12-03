@@ -36,6 +36,10 @@ ACE_ARCHIVE = "akustia-ace-windows-x64.zip"
 ACE_REVISION = "666ac70204440867d8c01ba4b119cc79c95b370a"
 ACE_CONTEXT_SECONDS = 20
 ACE_VOCAL_CONTEXT_SECONDS = 30
+VOCAL_LANGUAGES = {
+    "en": "English", "pl": "Polish", "de": "German", "fr": "French",
+    "it": "Italian", "sv": "Swedish", "es": "Spanish",
+}
 SEED_COMMIT = "51383efd921027683c89e5348211d93ff12ac2a8"
 SEED_SOURCE = f"https://codeload.github.com/Plachtaa/seed-vc/zip/{SEED_COMMIT}"
 SEED_ARCHIVE_SIZE = 49003480
@@ -713,11 +717,13 @@ class Engines:
         if isolated_vocal:
             caption = "Solo lead singing from the first beat, with clear vocals and sparse accompaniment. " + caption
         lyrics = "[Instrumental]" if instrumental else str(spec.get("lyrics") or "").strip()
+        language = spec.get("language") or spec.get("vocal_language") or "auto"
+        vocal_language = "unknown" if instrumental else "" if language == "auto" else language
         seed = spec.get("seed")
         context = ACE_VOCAL_CONTEXT_SECONDS if isolated_vocal else ACE_CONTEXT_SECONDS
         duration = max(context, spec.get("duration", 30))
         request = {"caption": caption, "lyrics": lyrics, "duration": duration,
-                   "vocal_language": spec.get("language") or spec.get("vocal_language") or ("unknown" if instrumental else ""),
+                   "vocal_language": vocal_language,
                    "seed": seed if type(seed) is int else -1, "lm_seed": seed if type(seed) is int else -1,
                    "output_format": "wav16", "inference_steps": 8, "lm_batch_size": 1, "synth_batch_size": 1,
                    "lm_mode": "generate", "use_cot_caption": False}
@@ -729,7 +735,12 @@ class Engines:
         with tempfile.TemporaryDirectory(prefix="ace-job-", dir=target.parent) as scratch:
             directory = Path(scratch)
             original = directory / "request.json"
-            original.write_text(json.dumps(request, ensure_ascii=False), encoding="utf-8")
+            planner_request = request
+            if not lyrics and vocal_language in VOCAL_LANGUAGES:
+                # With no lyrics, the native planner reads the caption to write the song.
+                planner_request = {**request, "caption": caption +
+                                   f"\nWrite all sung lyrics in {VOCAL_LANGUAGES[vocal_language]}."}
+            original.write_text(json.dumps(planner_request, ensure_ascii=False), encoding="utf-8")
             active = original
             if not instrumental:
                 report("arrangement", None, "Arranging the sung performance" if lyrics else "Writing lyrics and planning the song")

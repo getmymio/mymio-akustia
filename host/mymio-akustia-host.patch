@@ -313,10 +313,10 @@ index 314674dcd99be7a2fd5d1f9aeda68756fbe1e067..b605df86a8dd9f8a907a0a30c7b6385d
          self.assertIsNone(setup.install_guard)
 diff --git a/core/mymio_heart/akustia_extension.py b/core/mymio_heart/akustia_extension.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..40a6c5ba4e561c64046016cf5ae0335edd1e2903
+index 0000000000000000000000000000000000000000..8a718800d5b3416e3c2891c40d10c2cd25b467fd
 --- /dev/null
 +++ b/core/mymio_heart/akustia_extension.py
-@@ -0,0 +1,295 @@
+@@ -0,0 +1,302 @@
 +"""Local host bridge for the official Akustia extension."""
 +
 +import asyncio
@@ -325,7 +325,7 @@ index 0000000000000000000000000000000000000000..40a6c5ba4e561c64046016cf5ae0335e
 +from pathlib import Path
 +import sys
 +import tempfile
-+from typing import Annotated, Literal
++from typing import Annotated, Literal, get_args
 +from uuid import uuid4
 +
 +from fastapi import APIRouter, HTTPException, Request
@@ -349,6 +349,7 @@ index 0000000000000000000000000000000000000000..40a6c5ba4e561c64046016cf5ae0335e
 +MAX_GENERATION_DURATION = 180
 +Identifier = Annotated[str, Field(pattern=r'^[a-zA-Z0-9_-]{1,80}$')]
 +Engine = Literal['ace-step', 'demucs', 'seed-vc']
++VocalLanguage = Literal['auto', 'en', 'pl', 'de', 'fr', 'it', 'sv', 'es']
 +
 +
 +class JobRequest(BaseModel):
@@ -358,6 +359,7 @@ index 0000000000000000000000000000000000000000..40a6c5ba4e561c64046016cf5ae0335e
 +    lyrics: Annotated[str, Field(max_length=6000)] = ''
 +    duration: Annotated[int, Field(ge=MIN_GENERATION_DURATION, le=MAX_GENERATION_DURATION)] = 30
 +    instrumental: bool = False
++    language: VocalLanguage = 'auto'
 +    voice: Literal['designed', 'profile'] = 'designed'
 +    profile_id: Identifier | None = None
 +    reference_id: Identifier | None = None
@@ -530,6 +532,7 @@ index 0000000000000000000000000000000000000000..40a6c5ba4e561c64046016cf5ae0335e
 +        'ffmpeg_available': bool(extension.ffmpeg),
 +        'min_duration': MIN_GENERATION_DURATION, 'max_duration': MAX_GENERATION_DURATION,
 +        'max_upload_duration': MAX_UPLOAD_DURATION, 'upload_limit': UPLOAD_LIMIT,
++        'vocal_languages': [language for language in get_args(VocalLanguage) if language != 'auto'],
 +        **values, 'profiles': profiles,
 +    }, headers={'Cache-Control': 'no-store'})
 +
@@ -576,7 +579,11 @@ index 0000000000000000000000000000000000000000..40a6c5ba4e561c64046016cf5ae0335e
 +            _select_reference, request.app.state.store, payload.profile_id, payload.reference_id,
 +        )
 +    try:
-+        return await runtime.submit(payload.model_dump(exclude_none=True), reference)
++        spec = payload.model_dump(exclude_none=True)
++        if (payload.language == 'auto' or payload.kind == 'replace' or payload.source_id
++                or (payload.kind == 'music' and payload.instrumental)):
++            spec.pop('language', None)
++        return await runtime.submit(spec, reference)
 +    except (OSError, ValueError, RuntimeError) as error:
 +        raise _problem(error) from None
 +
@@ -1521,10 +1528,10 @@ index 3b7ef792049b87fd6c1ecd1e711cfe1b509cbfb6..bef05a31b488373b1f621c4058e7c83f
    "python-socketio[asyncio-client]>=5.13,<6", "aiohttp>=3.11,<4", "websockets>=14,<18",
 diff --git a/core/tests/test_akustia_extension.py b/core/tests/test_akustia_extension.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..ee3bb894da18811ebc61b86524d4e13c9b8ed3b1
+index 0000000000000000000000000000000000000000..ca0b653529eb7e25337a3046713185a087c90ebf
 --- /dev/null
 +++ b/core/tests/test_akustia_extension.py
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,158 @@
 +"""Exercise the host's private My Voices and job boundary with a fixture runtime."""
 +
 +from fastapi.testclient import TestClient
@@ -1564,6 +1571,7 @@ index 0000000000000000000000000000000000000000..ee3bb894da18811ebc61b86524d4e13c
 +            assert reference.read_bytes() == b'approved take'
 +        (self.home / 'mix.wav').write_bytes(b'completed asset')
 +        row = {'id':'job1', 'kind':request['kind'], 'status':'completed',
++               'language': request.get('language'),
 +               'artifacts':[{'name':'mix.wav', 'url':'/api/akustia/jobs/job1/assets/mix.wav'}]}
 +        self.rows.append(row)
 +        return row
@@ -1623,6 +1631,7 @@ index 0000000000000000000000000000000000000000..ee3bb894da18811ebc61b86524d4e13c
 +        assert client.get('/live/akustia/').text == 'Akustia fixture'
 +        catalog = client.get('/api/akustia/catalog').json()
 +        assert catalog['engines']['music']['label'] == 'fixture engine'
++        assert catalog['vocal_languages'] == ['en', 'pl', 'de', 'fr', 'it', 'sv', 'es']
 +        assert catalog['profiles'] == [{
 +            'id': 'voice', 'name': 'My recording',
 +            'samples': [{'id': 'take', 'label': 'Dry take', 'duration': 6, 'language': 'pl'}],
@@ -1646,6 +1655,23 @@ index 0000000000000000000000000000000000000000..ee3bb894da18811ebc61b86524d4e13c
 +
 +        prepared.unlink()
 +        assert akustia_extension._select_reference(store, 'voice', 'take') == good
++
++
++def test_vocal_language_reaches_singing_but_not_other_workflows(tmp_path):
++    app = create_app(tmp_path)
++    with TestClient(app, base_url=ORIGIN, client=('127.0.0.1', 53400)) as client:
++        install_fixture(app, tmp_path)
++        body = {'kind': 'vocals', 'prompt': 'A warm solo singer'}
++        for language in ('en', 'pl', 'de', 'fr', 'it', 'sv', 'es'):
++            result = client.post('/api/akustia/jobs', json={**body, 'language': language}, headers=AUTH)
++            assert result.status_code == 202
++            assert result.json()['language'] == language
++        assert client.post('/api/akustia/jobs', json={**body, 'language': 'bad'}, headers=AUTH).status_code == 422
++        for changes in ({'language': 'auto'}, {'kind': 'music', 'instrumental': True, 'language': 'pl'},
++                        {'source_id': 'guide', 'language': 'de'}, {'kind': 'replace', 'language': 'fr'}):
++            result = client.post('/api/akustia/jobs', json={**body, **changes}, headers=AUTH)
++            assert result.status_code == 202
++            assert result.json()['language'] is None
 +
 +
 +def test_new_ffmpeg_is_applied_to_the_open_workspace(monkeypatch, tmp_path):
