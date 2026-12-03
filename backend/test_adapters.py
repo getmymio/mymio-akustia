@@ -9,6 +9,7 @@ import threading
 import unittest
 from unittest.mock import patch
 import wave
+import zipfile
 
 from backend import adapters
 
@@ -29,6 +30,7 @@ class AssetResponse(io.BytesIO):
 class AdapterTests(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, {"AKUSTIA_ACE_BIN": str(self.home / "native")}))
         self.engines = adapters.Engines(self.home, None)
         self.stop = threading.Event()
 
@@ -71,6 +73,7 @@ class AdapterTests(unittest.TestCase):
         with patch.object(self.engines, "_require") as require, patch.object(adapters, "_run") as process:
             def seed(command, **kwargs):
                 self.assertEqual(kwargs["env"]["HF_HUB_OFFLINE"], "1")
+                self.assertEqual(command[1:3], ["-c", adapters.SEED_CPU_ENTRY])
                 self.assertEqual(command[command.index("--f0-condition") + 1], "True")
                 self.assertEqual(command[command.index("--auto-f0-adjust") + 1], "False")
                 self.assertEqual(command[command.index("--fp16") + 1], "False")
@@ -94,6 +97,7 @@ class AdapterTests(unittest.TestCase):
         self.assertFalse(target.with_suffix(".part").exists())
 
         content = b"good"
+        target.write_bytes(b"fake")
         with patch.object(adapters, "urlopen", return_value=AssetResponse(content)):
             adapters._download("https://huggingface.co/test", target,
                                adapters.Weight("model", 4, hashlib.sha256(content).hexdigest()), self.report, self.stop)
@@ -105,3 +109,31 @@ class AdapterTests(unittest.TestCase):
                       stop=self.stop, label="Test process", timeout=5,
                       observe=lambda line: observed.append((line.strip(), threading.get_ident())))
         self.assertEqual(observed, [("stem progress", threading.get_ident())])
+
+    def test_managed_ace_runtime_accepts_only_the_verified_flat_archive(self):
+        self.engines.runtime.mkdir()
+
+        def install(entries):
+            stream = io.BytesIO()
+            with zipfile.ZipFile(stream, "w") as bundle:
+                for name, contents in entries:
+                    bundle.writestr(name, contents)
+            asset = stream.getvalue()
+            tag = "v0.1.0"
+            manifest = {"tag_name": tag, "assets": [{
+                "name": adapters.ACE_ARCHIVE, "size": len(asset),
+                "digest": "sha256:" + hashlib.sha256(asset).hexdigest(),
+                "browser_download_url": f"{adapters.ACE_RELEASE_ROOT}/download/{tag}/{adapters.ACE_ARCHIVE}",
+            }]}
+            with patch.object(adapters, "urlopen", side_effect=[AssetResponse(json.dumps(manifest).encode()),
+                                                               AssetResponse(asset)]):
+                self.engines._install_ace_release(self.report, self.stop)
+
+        tools = [("ace-lm.exe", b"lm"), ("ace-synth.exe", b"synth")]
+        with self.assertRaisesRegex(RuntimeError, "unexpected path"):
+            install([*tools, ("../attack.dll", b"blocked")])
+        self.assertFalse(self.engines._ace_bin().exists())
+
+        install([*tools, ("LICENSE-ACE.txt", b"MIT")])
+        self.assertEqual((self.engines._ace_bin() / "ace-lm.exe").read_bytes(), b"lm")
+        self.assertEqual((self.engines._ace_bin() / "ace-synth.exe").read_bytes(), b"synth")

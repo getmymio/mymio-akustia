@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable
+import ctypes
 from dataclasses import dataclass
+from functools import lru_cache
 import hashlib
 import json
 import ntpath
@@ -48,7 +50,7 @@ STAGES = {"ace-step": "Music generation", "demucs": "Vocal separation", "seed-vc
 class Weight:
     name: str
     size: int
-    sha256: str = ""
+    sha256: str
 
 
 # The exact public GGUFs at ACE_REVISION. The bundled tokenizer, DiT metadata and
@@ -61,7 +63,7 @@ ACE_WEIGHTS = (
 )
 SEED_WEIGHTS = (
     Weight(SEED_CHECKPOINT, 820865494, "42aef93ffe65857c840d270252fa040f7ba04514945ec460f3ac1ac2a96de684"),
-    Weight(SEED_CONFIG, 2408),
+    Weight(SEED_CONFIG, 2408, "ff86f343b08c2def405f075022eeb10dafba23c4eda36d151010f4ca6d7a1a0a"),
 )
 SEED_DEPENDENCIES = (
     ("lj1995/VoiceConversionWebUI", "e6d0c1a17da07c33557852f9dfa2bd44cc75737d", "checkpoints", (
@@ -71,12 +73,12 @@ SEED_DEPENDENCIES = (
         Weight("campplus_cn_common.bin", 28036335, "3388cf5fd3493c9ac9c69851d8e7a8badcfb4f3dc631020c4961371646d5ada8"),
     )),
     ("openai/whisper-small", "973afd24965f72e36ca33b3055d56a652f456b4d", "checkpoints/hf_cache", (
-        Weight("config.json", 1967),
+        Weight("config.json", 1967, "e6a2b489da1b5aed65a8eb8d1e7466fa867ad5643a8bc138ba708bd56b2875c4"),
         Weight("model.safetensors", 966995080, "1d7734884874f1a1513ed9aa760a4f8e97aaa02fd6d93a3a85d27b2ae9ca596b"),
-        Weight("preprocessor_config.json", 184990),
+        Weight("preprocessor_config.json", 184990, "9b5cd03a36fbb8a627c64d98a5b5b126ead95a77720723944487311f0110b666"),
     )),
     ("nvidia/bigvgan_v2_44khz_128band_512x", "95a9d1dcb12906c03edd938d77b9333d6ded7dfb", "checkpoints/hf_cache", (
-        Weight("config.json", 1403),
+        Weight("config.json", 1403, "65b7f487bfaf15256056a75f6667ef5f640214c981922a111927873705ea4ddb"),
         Weight("bigvgan_generator.pt", 489041291, "d9fe7ec6bd0b44ed9d66973d5012d8181c1570b01e5c72df51973e241dccd357"),
     )),
 )
@@ -85,6 +87,28 @@ SEED_PACKAGES = (
     "munch==4.0.0", "einops==0.8.0", "descript-audio-codec==1.0.0",
     "transformers==4.46.3", "soundfile==0.12.1", "pyyaml==6.0.2",
 )
+
+# The pinned upstream CLI hardcodes FP16 for the Whisper encoder. Its CPU
+# kernels are substantially slower in FP16. Keep the upstream source intact
+# and apply the precision override only in the isolated CPU subprocess.
+SEED_CPU_ENTRY = """
+import runpy
+
+import torch
+from transformers import WhisperModel
+
+load_whisper = WhisperModel.from_pretrained
+
+
+def load_cpu_whisper(*args, **kwargs):
+    kwargs['torch_dtype'] = torch.float32
+    return load_whisper(*args, **kwargs)
+
+
+WhisperModel.from_pretrained = staticmethod(load_cpu_whisper)
+torch.backends.mps.is_available = lambda: False
+runpy.run_path('inference.py', run_name='__main__')
+"""
 
 
 def _check_cancel(stop: threading.Event) -> None:
@@ -104,10 +128,26 @@ def _asset_url(repo: str, revision: str, file: str) -> str:
     return f"https://huggingface.co/{repo}/resolve/{revision}/{file}"
 
 
-def _download(url: str, path: Path, weight: Weight, report: Report, stop: threading.Event) -> None:
-    if _present(path, weight.size):
-        return
+@lru_cache(maxsize=1)
+def _cuda_available() -> bool:
+    try:
+        cuda = ctypes.WinDLL("nvcuda.dll") if os.name == "nt" else ctypes.CDLL("libcuda.so.1")
+        devices = ctypes.c_int()
+        return cuda.cuInit(0) == 0 and cuda.cuDeviceGetCount(ctypes.byref(devices)) == 0 and devices.value > 0
+    except (OSError, AttributeError):
+        return False
+
+
+def _download(url: str, path: Path, weight: Weight, report: Report, stop: threading.Event,
+              description: str | None = None) -> None:
     _check_cancel(stop)
+    if _present(path, weight.size):
+        try:
+            with path.open("rb") as cached:
+                if hashlib.file_digest(cached, "sha256").hexdigest() == weight.sha256:
+                    return
+        except OSError:
+            raise RuntimeError(f"Could not open {weight.name}. Check access to the Akustia model folder.") from None
     path.parent.mkdir(parents=True, exist_ok=True)
     if weight.size and shutil.disk_usage(path.parent).free < weight.size:
         raise RuntimeError(f"There is not enough disk space to download {weight.name}.")
@@ -134,10 +174,10 @@ def _download(url: str, path: Path, weight: Weight, report: Report, stop: thread
                 percent = min(99, downloaded * 100 // total) if total else None
                 if percent is not None and percent != last_percent:
                     last_percent = percent
-                    report("download", percent, f"Downloading {weight.name}")
+                    report("download", percent, f"Downloading {description or weight.name}")
         if not downloaded or weight.size and downloaded != weight.size:
             raise RuntimeError(f"{weight.name} ended before the expected file size.")
-        if weight.sha256 and not digest.hexdigest().startswith(weight.sha256):
+        if digest.hexdigest() != weight.sha256:
             raise RuntimeError(f"{weight.name} did not pass its checksum. Try the download again.")
         _check_cancel(stop)
         temporary.replace(path)
@@ -294,9 +334,10 @@ class Engines:
 
     def _device(self, engine: str, candidate: str | None = None) -> str:
         supported = ("cpu", "vulkan", "cuda") if engine == "ace-step" else ("cpu", "cuda")
-        device = candidate or self._settings(engine).get("device") or "cpu"
-        if device == "auto":
-            device = self._settings(engine).get("device") or "cpu"
+        saved = self._settings(engine).get("device")
+        device = saved if saved in supported else "cpu"
+        if candidate not in (None, "", "auto"):
+            device = candidate
         if device not in supported:
             raise RuntimeError(f"{STAGES[engine]} does not support the selected device. Choose CPU in Akustia setup.")
         return device
@@ -313,6 +354,17 @@ class Engines:
             files.extend((_asset_url(repo, revision, item.name), snapshot / item.name, item) for item in weights)
         return files
 
+    def _seed_references(self) -> list[tuple[Path, str]]:
+        return [(self._seed_dir() / cache / ("models--" + repo.replace("/", "--")) / "refs/main", revision)
+                for repo, revision, cache, _ in SEED_DEPENDENCIES]
+
+    def _seed_models_ready(self) -> bool:
+        try:
+            return (all(_present(path, weight.size) for _, path, weight in self._seed_model_files()) and
+                    all(path.read_text(encoding="utf-8") == revision for path, revision in self._seed_references()))
+        except (OSError, UnicodeError):
+            return False
+
     def catalog(self) -> list[dict]:
         statuses = []
         managed_ace = os.name == "nt" and platform.machine().lower() in ("amd64", "x86_64")
@@ -322,7 +374,9 @@ class Engines:
             if engine == "ace-step":
                 runtime_ready = all(tool.is_file() for tool in self._ace_tools())
                 model_ready = all(_present(self._ace_models() / item.name, item.size) for item in ACE_WEIGHTS)
-                devices = ["cpu", "vulkan", "cuda"] if external_ace else ["cpu"]
+                devices = ["cpu", "vulkan"] if external_ace else ["cpu"]
+                if external_ace and _cuda_available():
+                    devices.append("cuda")
                 download_gb = 3.28
                 size_label = "3.3 GB for compact music weights"
                 can_setup = runtime_ready or managed_ace and not external_ace
@@ -331,7 +385,7 @@ class Engines:
             elif engine == "demucs":
                 runtime_ready = self._python(engine, device).is_file() and bool(self._settings(engine))
                 model_ready = _present(self._demucs_cache() / "hub/checkpoints" / DEMUCS_MODEL, DEMUCS_SIZE)
-                devices = ["cpu", "cuda"]
+                devices = ["cpu", "cuda"] if _cuda_available() else ["cpu"]
                 download_gb = 0.08
                 size_label = "84 MB plus the first-time PyTorch runtime"
                 can_setup = True
@@ -339,8 +393,8 @@ class Engines:
             else:
                 runtime_ready = (self._python(engine, device).is_file() and (self._seed_dir() / "inference.py").is_file()
                                  and bool(self._settings(engine)))
-                model_ready = all(_present(path, weight.size) for _, path, weight in self._seed_model_files())
-                devices = ["cpu", "cuda"]
+                model_ready = self._seed_models_ready()
+                devices = ["cpu", "cuda"] if _cuda_available() else ["cpu"]
                 download_gb = 2.49
                 size_label = "2.5 GB plus the first-time PyTorch runtime"
                 can_setup = True
@@ -370,9 +424,10 @@ class Engines:
         for tool in tools:
             _run([str(tool), "--help"], cwd=tool.parent, env=self._base_env(), stop=stop,
                  timeout=30, label="ACE-Step runtime check")
-        for item in ACE_WEIGHTS:
+        labels = ("the music text encoder", "the lyrics writer", "the music generation model", "the music audio decoder")
+        for item, description in zip(ACE_WEIGHTS, labels, strict=True):
             url = _asset_url("Serveurperso/ACE-Step-1.5-GGUF", ACE_REVISION, item.name)
-            _download(url, self._ace_models() / item.name, item, report, stop)
+            _download(url, self._ace_models() / item.name, item, report, stop, description)
 
     def _install_ace_release(self, report: Report, stop: threading.Event) -> None:
         report("setup", None, "Finding the official Akustia CPU runner")
@@ -401,7 +456,7 @@ class Engines:
         with tempfile.TemporaryDirectory(prefix="ace-install-", dir=self.runtime) as scratch:
             directory = Path(scratch)
             archive = directory / ACE_ARCHIVE
-            _download(url, archive, Weight(ACE_ARCHIVE, size, digest), report, stop)
+            _download(url, archive, Weight(ACE_ARCHIVE, size, digest), report, stop, "the ACE-Step CPU runner")
             binaries = directory / "bin"
             binaries.mkdir()
             expected = {"ace-lm.exe", "ace-synth.exe"}
@@ -432,6 +487,8 @@ class Engines:
         env["TORCH_HOME"] = str(self._demucs_cache())
         env["HF_HUB_OFFLINE"] = "1"
         env["TRANSFORMERS_OFFLINE"] = "1"
+        if engine == "seed-vc":
+            env["HF_HUB_CACHE"] = str(self._seed_dir() / "checkpoints/hf_cache")
         env["OMP_NUM_THREADS"] = str(max(1, min(6, (os.cpu_count() or 2) // 2)))
         if device == "cpu":
             env["CUDA_VISIBLE_DEVICES"] = "-1"
@@ -457,6 +514,7 @@ class Engines:
                   "--index-url", f"https://download.pytorch.org/whl/{revision}"], cwd=self.home, env=env, stop=stop,
                  label="PyTorch setup")
             packages = ("demucs==4.0.1", "numpy==1.26.4", "soundfile==0.12.1") if engine == "demucs" else SEED_PACKAGES
+            report("setup", None, f"Installing the {STAGES[engine].lower()} libraries")
             _run([str(python), "-m", "pip", "install", *packages], cwd=self.home, env=env, stop=stop,
                  label=f"{STAGES[engine]} library setup")
         imports = ("import demucs.separate, torch, soundfile" if engine == "demucs" else
@@ -477,7 +535,8 @@ class Engines:
         with tempfile.TemporaryDirectory(prefix="seed-source-", dir=self.runtime) as scratch:
             directory = Path(scratch)
             archive = directory / "seed-vc.zip"
-            _download(SEED_SOURCE, archive, Weight(archive.name, SEED_ARCHIVE_SIZE, SEED_ARCHIVE_SHA), report, stop)
+            _download(SEED_SOURCE, archive, Weight(archive.name, SEED_ARCHIVE_SIZE, SEED_ARCHIVE_SHA), report, stop,
+                      "the Seed-VC source code")
             temporary = directory / "seed-vc"
             temporary.mkdir()
             with zipfile.ZipFile(archive) as package:
@@ -506,6 +565,8 @@ class Engines:
         if engine not in STAGES:
             raise RuntimeError("Select an Akustia engine to install.")
         device = self._device(engine, device)
+        if device == "cuda" and not _cuda_available():
+            raise RuntimeError("Akustia could not find an NVIDIA CUDA device. Choose CPU, or use Vulkan with a compatible ACE-Step build.")
         self.runtime.mkdir(parents=True, exist_ok=True)
         _check_cancel(stop)
         if engine == "ace-step":
@@ -516,12 +577,15 @@ class Engines:
             self._prepare_python(engine, device, report, stop)
             if engine == "demucs":
                 path = self._demucs_cache() / "hub/checkpoints" / DEMUCS_MODEL
-                _download(DEMUCS_URL, path, Weight(DEMUCS_MODEL, DEMUCS_SIZE, DEMUCS_SHA), report, stop)
+                _download(DEMUCS_URL, path, Weight(DEMUCS_MODEL, DEMUCS_SIZE, DEMUCS_SHA), report, stop,
+                          "the vocal separation model")
             else:
+                labels = {SEED_CHECKPOINT: "the singing conversion model", SEED_CONFIG: "the singing model configuration",
+                          "rmvpe.pt": "the pitch tracker", "campplus_cn_common.bin": "the voice reference encoder",
+                          "model.safetensors": "the singing analysis model", "bigvgan_generator.pt": "the singing audio decoder"}
                 for url, path, weight in self._seed_model_files():
-                    _download(url, path, weight, report, stop)
-                for repo, revision, cache, _ in SEED_DEPENDENCIES:
-                    main = self._seed_dir() / cache / ("models--" + repo.replace("/", "--")) / "refs" / "main"
+                    _download(url, path, weight, report, stop, labels.get(weight.name, "voice model settings"))
+                for main, revision in self._seed_references():
                     main.parent.mkdir(parents=True, exist_ok=True)
                     main.write_text(revision, encoding="utf-8")
         _check_cancel(stop)
@@ -567,8 +631,14 @@ class Engines:
             report("synthesis", None, "Generating the stereo track")
 
             def observe(line: str) -> None:
-                if line.startswith("[VAE-Decode"):
-                    report("synthesis", None, "Decoding the generated music into audio")
+                if line.startswith("[Encode-Text] Per-batch encoding done"):
+                    report("synthesis", 15, "Prepared the musical directions")
+                elif line.startswith("[Init-Noise] Starting"):
+                    report("synthesis", None, "Synthesizing the performance")
+                elif line.startswith("[DiT-Generate] Total"):
+                    report("synthesis", 80, "Decoding the generated music into audio")
+                elif line.startswith("[VAE-Decode") and "] Decode:" in line:
+                    report("synthesis", 97, "Writing the stereo track")
 
             _run([str(synth), "--models", str(self._ace_models()), "--request", str(active)], cwd=synth.parent,
                  env=env, stop=stop, label="ACE-Step music generation", observe=observe)
@@ -606,15 +676,30 @@ class Engines:
         steps = 30
         semitone = int(spec.get("semitone_shift", 0))
         semitone = max(-12, min(12, semitone))
+        section = 0
+        last_step = 0
+
+        def observe(line: str) -> None:
+            nonlocal section, last_step
+            match = re.search(r"\|\s*(\d{1,3})/(\d{1,3})\s*\[", line)
+            if not match:
+                return
+            current, total = int(match[1]), int(match[2])
+            if current < last_step or section == 0:
+                section += 1
+            last_step = current
+            report("conversion", None, f"Converting section {section} · {current} of {total} processing steps")
+
         with tempfile.TemporaryDirectory(prefix="voice-convert-", dir=target.parent) as scratch:
             directory = Path(scratch)
-            _run([str(self._python(engine, device)), "inference.py", "--source", str(source.resolve()),
+            invocation = ["-c", SEED_CPU_ENTRY] if device == "cpu" else ["inference.py"]
+            _run([str(self._python(engine, device)), *invocation, "--source", str(source.resolve()),
                   "--target", str(reference.resolve()), "--output", str(directory), "--diffusion-steps", str(steps),
                   "--length-adjust", "1.0", "--inference-cfg-rate", "0.7", "--f0-condition", "True",
                   "--auto-f0-adjust", "False", "--semi-tone-shift", str(semitone),
                   "--fp16", "True" if device == "cuda" else "False", "--checkpoint", str(model / SEED_CHECKPOINT),
                   "--config", str(model / SEED_CONFIG)], cwd=self._seed_dir(), env=self._python_env(engine, device),
-                 stop=stop, label="Seed-VC singing conversion")
+                 stop=stop, label="Seed-VC singing conversion", observe=observe)
             source_name = source.name.split(".", 1)[0]
             reference_name = reference.name.split(".", 1)[0]
             expected = directory / f"vc_{source_name}_{reference_name}_1.0_{steps}_0.7.wav"

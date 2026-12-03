@@ -12,6 +12,14 @@ Akustia is a local Mymio Live extension for making tracks, generating singing pe
 
 A speaking reference supplies identity. The model needs an actual singing guide for rhythm, pitches and lyrics. Generated or imported audio remains on the computer during processing. Replacing vocals keeps the separated backing as the mix source. A separator can leave some vocal bleed, especially in harmonies or heavily reverberant recordings.
 
+## Data flow and quality controls
+
+1. Pick a task in Live. Akustia lists the exact engines it needs before submitting. A supplied clean vocal guide skips both music generation and separation. A supplied replacement stem skips voice conversion.
+2. FFmpeg decodes uploads into 48 kHz stereo PCM, bounded to ten minutes and 200 MB per upload. The browser gets a local upload ID. For My Voices, Heart resolves the selected recording against the saved profile, checks that the take is still available, and blocks known multi-speaker or pending-review takes.
+3. The queue runs setup or inference in order. Setup pins the code and model versions, validates file sizes and checksums, and uses isolated environments. Setup downloads come from GitHub and the model publishers. Inference uses the files already on disk.
+4. Conversion conditions on a copy of the selected reference and carries over the guide’s pitch and tempo. Preserve the original track length when remixing. A supplied replacement starts at zero and is padded or trimmed to the source length. Its placement comes from the uploaded audio timeline.
+5. Apply vocal and backing gain independently and limit peaks before encoding the final mix. Keep the original and converted stems available for listening and editing. A failed or cancelled render leaves no finished artifacts.
+
 ## Engines and compute
 
 | Stage | Selected adapter | Reason |
@@ -31,6 +39,19 @@ Use private runtime environments for model code. Reuse the existing FFmpeg binar
 - Akustia owns its control room, model adapters, job scheduler, processing pipeline and artifacts under its own local data directory. Install versioned sources through the existing GitHub checksum-verifying Extensions manager.
 - Run one heavy job at a time in Akustia. Launch inference subprocesses with explicit input and output files. Do not hold the Live speech scheduler lock during music generation. Persist lifecycle state, restrict upload size and duration, and keep completed outputs independent of scratch files.
 - A process restart marks interrupted work explicitly. Preview and download use opaque job and asset IDs. Executable paths, model endpoints and local filesystem paths are unavailable in normal browser job payloads. Raw input tracks and voice references stay private to the local instance.
+
+## Host interface
+
+| Endpoint | Responsibility |
+| --- | --- |
+| `GET /api/akustia/catalog` | Report local model readiness, upload limits and available My Voices takes. |
+| `POST /api/akustia/uploads` | Validate and stage an audio file. |
+| `GET /api/akustia/jobs` and `POST /api/akustia/jobs` | Read history and queue a render. |
+| `POST /api/akustia/engines/{engine}/setup` | Download the selected runtime and weights in the local queue. |
+| `POST /api/akustia/jobs/{id}/cancel` | Signal the worker to stop queued or active work. |
+| `GET /api/akustia/jobs/{id}/assets/{name}` | Preview or download an artifact from a completed job. |
+
+SQLite stores job status and audio metadata. The browser polls more frequently while work is active and polls less often when the queue is idle. A job stays visible through queued, running and terminal states with a current phase and progress when the engine reports it. Heavy inference subprocesses use reduced scheduling priority on Windows to leave headroom for Live.
 
 ## Delivery and verification
 
