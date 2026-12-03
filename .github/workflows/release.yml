@@ -77,6 +77,9 @@ jobs:
         with:
           name: ace-windows-x64
           path: dist
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
       - name: Test and package
         env:
           RELEASE_TAG: ${{ github.ref_name }}
@@ -86,7 +89,10 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y ffmpeg
           fi
+          python -m pip install 'numpy==1.26.4' 'soundfile==0.12.1'
           python -m unittest discover -s backend
+          node --input-type=module --check < site/jobs.js
+          node --input-type=module --check < site/studio.js
           python scripts/package.py
           python scripts/package_host.py host-sdk
           python scripts/release_manifest.py

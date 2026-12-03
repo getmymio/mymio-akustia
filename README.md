@@ -8,6 +8,8 @@ Akustia is a local music and vocal workspace for Mymio. Make a track from a prom
 2. Select **Open**, then choose **Model setup** in Akustia. Install the models listed for your task. Models download once and generation runs on your computer.
 3. Start with a short preview. The first run takes longer while the models load, especially on CPU.
 
+Use the current compatibility bundle if you installed Mymio through an earlier Akustia release. It includes the shared audio tools and recognizes level-prepared recordings from My Voices. Leave the optional OmniVoice download unchecked if you are setting up Mymio for Akustia alone.
+
 ## Create
 
 | Task | What to provide | What you can download |
@@ -16,7 +18,7 @@ Akustia is a local music and vocal workspace for Mymio. Make a track from a prom
 | **Create vocals** | Generate a vocal from lyrics and a description. With **My Voices**, you can use a generated guide or upload a clean sung guide and apply a saved voice to it. | The vocal WAV. A generated guide also produces a mix and backing. |
 | **Replace vocals** | Upload a song, then choose a My Voices recording or add a replacement vocal stem. Line up an uploaded stem with the start of the original track before importing it. | The original vocal, backing, replacement vocal and new mix. |
 
-A saved speaking sample supplies the voice’s timbre. The singing guide supplies the words, melody and timing. Use a clean recording of one speaker and listen to the result before using it. Stem separation can leave traces of the original singer in the backing.
+A saved speaking sample supplies the voice’s timbre. The singing guide supplies the words, melody and timing. Use a clean recording of one speaker and listen to the result before using it. When generating a new vocal, describe the singer and keep the accompaniment sparse. Akustia looks for an audible lead-vocal passage and keeps all the stems aligned. Stem separation can leave traces of the original singer in the backing.
 
 ## Models and hardware
 
@@ -24,6 +26,6 @@ A saved speaking sample supplies the voice’s timbre. The singing guide supplie
 - **Demucs** separates vocals from a mix. Its model is about 84 MB plus a dedicated PyTorch environment. [Demucs source](https://github.com/facebookresearch/demucs)
 - **Seed-VC** converts singing to the selected voice. Setup downloads the pinned source and about 2.5 GB of models, plus the isolated Python environment. Even a short clip can take a few minutes to convert on CPU. [Seed-VC source and license](https://github.com/Plachtaa/seed-vc)
 
-Generated tracks can be 5 to 180 seconds. Uploaded audio can be up to 10 minutes and 200 MB per file. Models, uploads and results are stored in the `akustia` folder inside your Mymio data directory. Use audio and voice recordings you have permission to use.
+Generated tracks can be 10 to 180 seconds. Uploaded audio can be up to 10 minutes and 200 MB per file. Models, uploads and results are stored in the `akustia` folder inside your Mymio data directory. Use audio and voice recordings you have permission to use.
 
 See the [architecture](ARCHITECTURE.md) for the editing pipeline, process boundaries and verification plan. Akustia is licensed under [AGPL-3.0-only](LICENSE). The engines and weights retain their own licenses.

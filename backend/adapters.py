@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from array import array
 from collections import deque
 from collections.abc import Callable
 import ctypes
@@ -24,6 +25,7 @@ import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
+import wave
 import zipfile
 
 
@@ -32,6 +34,8 @@ Report = Callable[[str, int | None, str], None]
 ACE_RELEASE_ROOT = "https://github.com/getmymio/mymio-akustia/releases"
 ACE_ARCHIVE = "akustia-ace-windows-x64.zip"
 ACE_REVISION = "666ac70204440867d8c01ba4b119cc79c95b370a"
+ACE_CONTEXT_SECONDS = 20
+ACE_VOCAL_CONTEXT_SECONDS = 30
 SEED_COMMIT = "51383efd921027683c89e5348211d93ff12ac2a8"
 SEED_SOURCE = f"https://codeload.github.com/Plachtaa/seed-vc/zip/{SEED_COMMIT}"
 SEED_ARCHIVE_SIZE = 49003480
@@ -118,9 +122,17 @@ import sys
 import numpy as np
 import soundfile as sf
 
+samples = clipped = 0
+total = power = 0.
 for block in sf.blocks(sys.argv[1], blocksize=65536, dtype='float32'):
     if not np.isfinite(block).all():
         sys.exit('AKUSTIA_NONFINITE_WAVE')
+    samples += block.size
+    clipped += np.count_nonzero(np.abs(block) >= .9999)
+    total += np.sum(block, dtype='float64')
+    power += np.sum(np.square(block, dtype='float64'))
+if not samples or power / samples - (total / samples) ** 2 <= 1e-10 or clipped / samples >= .25:
+    sys.exit('AKUSTIA_UNUSABLE_VOICE_WAVE')
 """
 CPU_ARITHMETIC_CHECK = """
 import os
@@ -298,6 +310,8 @@ def _run(command: list[str], *, cwd: Path, env: dict[str, str], stop: threading.
         diagnostic = "".join(tail).lower()
         if "akustia_nonfinite_wave" in diagnostic:
             raise RuntimeError("The voice model returned invalid audio. Try a different clean recording and render again.")
+        if "akustia_unusable_voice_wave" in diagnostic:
+            raise RuntimeError("The voice model returned silent or severely distorted audio. Try a different clean recording and render again.")
         if "akustia_cpu_arithmetic_failed" in diagnostic:
             raise RuntimeError("The installed CPU audio libraries produced incorrect results. Repair this model in Akustia setup.")
         if "ggml_backend=" in diagnostic or "cuda is not available" in diagnostic:
@@ -322,6 +336,37 @@ def _checked_wav(path: Path) -> Path:
     except OSError:
         pass
     raise RuntimeError("The engine finished without a readable WAV file. Try a shorter clip or repair the engine in setup.")
+
+
+def _checked_music(path: Path, stop: threading.Event) -> Path:
+    try:
+        with wave.open(str(_checked_wav(path)), "rb") as recording:
+            channels = recording.getnchannels()
+            if channels not in (1, 2) or recording.getsampwidth() != 2:
+                raise wave.Error("Expected signed 16-bit PCM")
+            sums = [0] * channels
+            squares = [0] * channels
+            frames = 0
+            while chunk := recording.readframes(32768):
+                _check_cancel(stop)
+                samples = array("h", chunk)
+                if sys.byteorder != "little":
+                    samples.byteswap()
+                frames += len(samples) // channels
+                for channel in range(channels):
+                    values = samples[channel::channels]
+                    sums[channel] += sum(values)
+                    squares[channel] += sum(value * value for value in values)
+            if frames == recording.getnframes() and frames:
+                means = [total / frames for total in sums]
+                variances = [power / frames - mean * mean for power, mean in zip(squares, means, strict=True)]
+                biased = any(abs(mean) > 1024 and mean * mean > variance
+                             for mean, variance in zip(means, variances, strict=True))
+                if max(variances) >= 64 and not biased:
+                    return path
+    except (EOFError, OSError, ValueError, wave.Error) as exc:
+        raise RuntimeError("ACE-Step returned an unreadable music track. Try rendering again.") from exc
+    raise RuntimeError("ACE-Step returned silent or distorted music. Try a longer length or a different seed.")
 
 
 class Engines:
@@ -450,10 +495,12 @@ class Engines:
                 size_label = "2.5 GB plus the first-time PyTorch runtime"
                 can_setup = True
                 missing_runtime = "Install Seed-VC and its singing conversion models."
-            ready = runtime_ready and model_ready
+            ready = runtime_ready and model_ready and device in devices
             message = f"Ready on {device.upper()}." if ready else missing_runtime
             if runtime_ready and not model_ready:
                 message = "Model files are missing. Open setup to download them."
+            if device not in devices:
+                message = f"The selected {device.upper()} device is unavailable. Open setup and choose CPU."
             statuses.append({"id": engine, "label": label, "ready": ready, "message": message,
                              "runtime_ready": runtime_ready, "model_ready": model_ready, "device": device,
                              "devices": devices, "can_setup": can_setup, "download_gb": download_gb,
@@ -661,12 +708,19 @@ class Engines:
         device = self._device("ace-step", spec.get("device"))
         self._require("ace-step", device)
         caption = str(spec.get("prompt") or spec.get("caption") or "").strip() or "A melodic song shaped around these lyrics"
-        lyrics = "[Instrumental]" if spec.get("instrumental") else str(spec.get("lyrics") or "").strip()
+        instrumental = spec.get("instrumental", False)
+        isolated_vocal = spec.get("kind") == "vocals"
+        if isolated_vocal:
+            caption = "Solo lead singing from the first beat, with clear vocals and sparse accompaniment. " + caption
+        lyrics = "[Instrumental]" if instrumental else str(spec.get("lyrics") or "").strip()
         seed = spec.get("seed")
-        request = {"caption": caption, "lyrics": lyrics, "duration": spec.get("duration_seconds", spec.get("duration", 30)),
-                   "vocal_language": spec.get("language") or spec.get("vocal_language") or "unknown",
+        context = ACE_VOCAL_CONTEXT_SECONDS if isolated_vocal else ACE_CONTEXT_SECONDS
+        duration = max(context, spec.get("duration", 30))
+        request = {"caption": caption, "lyrics": lyrics, "duration": duration,
+                   "vocal_language": spec.get("language") or spec.get("vocal_language") or ("unknown" if instrumental else ""),
                    "seed": seed if type(seed) is int else -1, "lm_seed": seed if type(seed) is int else -1,
-                   "output_format": "wav16", "inference_steps": 8, "lm_batch_size": 1, "synth_batch_size": 1}
+                   "output_format": "wav16", "inference_steps": 8, "lm_batch_size": 1, "synth_batch_size": 1,
+                   "lm_mode": "generate", "use_cot_caption": False}
         lm, synth = self._ace_tools()
         env = self._base_env()
         env["GGML_BACKEND"] = {"cpu": "CPU", "vulkan": "Vulkan0", "cuda": "CUDA0"}[device]
@@ -677,13 +731,26 @@ class Engines:
             original = directory / "request.json"
             original.write_text(json.dumps(request, ensure_ascii=False), encoding="utf-8")
             active = original
-            if not lyrics:
-                report("arrangement", None, "Writing lyrics and planning the song")
+            if not instrumental:
+                report("arrangement", None, "Arranging the sung performance" if lyrics else "Writing lyrics and planning the song")
                 _run([str(lm), "--models", str(self._ace_models()), "--request", str(original)], cwd=lm.parent,
                      env=env, stop=stop, label="ACE-Step song planning")
                 active = directory / "request0.json"
-                if not active.is_file():
-                    raise RuntimeError("ACE-Step could not plan the song. Add lyrics or choose instrumental and retry.")
+                try:
+                    plan = json.loads(active.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as exc:
+                    raise RuntimeError("ACE-Step could not plan the song. Add lyrics or choose instrumental and retry.") from exc
+                planned_lyrics = lyrics or (plan.get("lyrics") if isinstance(plan, dict) else None)
+                if not isinstance(planned_lyrics, str) or not planned_lyrics.strip():
+                    raise RuntimeError("ACE-Step could not write lyrics. Add your own lyrics or choose instrumental and retry.")
+                codes = plan.get("audio_codes") if isinstance(plan, dict) else None
+                if not isinstance(codes, str) or not codes.strip():
+                    raise RuntimeError("ACE-Step could not arrange a vocal performance. Try a different prompt or seed.")
+                directions = {key: plan[key] for key in ("bpm", "keyscale", "timesignature", "vocal_language") if plan.get(key)}
+                if request["vocal_language"]:
+                    directions["vocal_language"] = request["vocal_language"]
+                active.write_text(json.dumps({**request, **directions, "lyrics": planned_lyrics,
+                                              "audio_codes": codes}, ensure_ascii=False), encoding="utf-8")
             report("synthesis", None, "Generating the stereo track")
 
             def observe(line: str) -> None:
@@ -699,7 +766,7 @@ class Engines:
             _run([str(synth), "--models", str(self._ace_models()), "--request", str(active)], cwd=synth.parent,
                  env=env, stop=stop, label="ACE-Step music generation", observe=observe)
             _check_cancel(stop)
-            _checked_wav(active.with_name(active.stem + "0.wav")).replace(target)
+            _checked_music(active.with_name(active.stem + "0.wav"), stop).replace(target)
 
     def separate(self, source: Path, directory: Path, report: Report, stop: threading.Event) -> tuple[Path, Path]:
         engine = "demucs"

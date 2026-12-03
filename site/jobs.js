@@ -47,9 +47,11 @@ export async function request(path, { method = 'GET', body } = {}) {
   if (!response.ok) {
     const detail = typeof data?.detail === 'string' ? data.detail :
       Array.isArray(data?.detail) ? data.detail.map(issue => issue.msg).filter(Boolean).join(' ') : data?.message;
-    throw new Error(detail || (response.status === 404
+    const error = new Error(detail || (response.status === 404
       ? 'Akustia is unavailable. Open it from Extensions in Mymio Live.'
       : 'Mymio could not complete that request.'));
+    error.status = response.status;
+    throw error;
   }
   if (!data || typeof data !== 'object') throw new Error('Mymio returned an unreadable response.');
   return data;
@@ -92,12 +94,36 @@ function deviceOptions(engine) {
 export function attachQueue(updateCatalog) {
   const cards = new Map();
   const setupRequests = new Set();
+  const cancelRequests = new Set();
   let jobs = [];
   let catalog;
   let timer;
   let refreshRequest;
   let setupSignature;
   let activePage = true;
+
+  function cancelButton(job, title, statusId) {
+    const cancel = element('button', 'text-button', cancelRequests.has(job.id) ? 'Cancelling…' : 'Cancel');
+    cancel.type = 'button';
+    cancel.disabled = cancelRequests.has(job.id);
+    cancel.setAttribute('aria-label', 'Cancel ' + title);
+    cancel.addEventListener('click', async () => {
+      if (cancelRequests.has(job.id)) return;
+      cancelRequests.add(job.id);
+      renderJobs();
+      renderSetup();
+      try {
+        await request('/jobs/' + encodeURIComponent(job.id) + '/cancel', { method: 'POST' });
+        await refreshAfterChange();
+      } catch (error) {
+        cancelRequests.delete(job.id);
+        renderJobs();
+        renderSetup();
+        status(statusId, error.message, true);
+      }
+    });
+    return cancel;
+  }
 
   function updateJob(row, job) {
     const engine = catalog?.engines?.[job.engine]?.label || job.engine;
@@ -113,7 +139,8 @@ export function attachQueue(updateCatalog) {
       time.dateTime = when.toISOString();
       identity.append(time);
     }
-    const jobStatus = Object.hasOwn(statuses, job.status) ? job.status : '';
+    const cancelFocused = row.contains(document.activeElement) && document.activeElement.matches('button');
+    const jobStatus = cancelRequests.has(job.id) ? 'cancelling' : Object.hasOwn(statuses, job.status) ? job.status : '';
     heading.append(identity, element('span', 'badge ' + jobStatus, statuses[jobStatus] || 'Pending'));
     row.replaceChildren(heading);
     if (job.message || job.phase) row.append(element('p', '', job.message || job.phase));
@@ -125,20 +152,9 @@ export function attachQueue(updateCatalog) {
       row.append(progress);
     }
     if (job.status === 'queued' || job.status === 'running') {
-      const cancel = element('button', 'text-button', 'Cancel');
-      cancel.type = 'button';
-      cancel.setAttribute('aria-label', 'Cancel ' + title);
-      cancel.addEventListener('click', async () => {
-        cancel.disabled = true;
-        try {
-          await request('/jobs/' + encodeURIComponent(job.id) + '/cancel', { method: 'POST' });
-          await refresh();
-        } catch (error) {
-          status('queue-status', error.message, true);
-          cancel.disabled = false;
-        }
-      });
+      const cancel = cancelButton(job, title, 'queue-status');
       row.append(cancel);
+      if (cancelFocused && !cancel.disabled) cancel.focus({ preventScroll: true });
     }
     const outputs = (Array.isArray(job.artifacts) ? job.artifacts : []).map(buildOutput).filter(Boolean);
     if (outputs.length) {
@@ -163,7 +179,7 @@ export function attachQueue(updateCatalog) {
         card = { node: element('article', 'job'), signature: '' };
         cards.set(job.id, card);
       }
-      const signature = JSON.stringify(job);
+      const signature = JSON.stringify([job, cancelRequests.has(job.id)]);
       if (card.signature !== signature) {
         updateJob(card.node, job);
         card.signature = signature;
@@ -179,26 +195,39 @@ export function attachQueue(updateCatalog) {
       if (!target.childElementCount) target.append(element('p', 'input-note', 'Model status will appear when Mymio connects.'));
       return;
     }
-    const installing = new Map(jobs.filter(job => job.kind === 'setup' && active.has(job.status))
-      .map(job => [job.engine, job]));
-    const signature = JSON.stringify([catalog.engines, catalog.ffmpeg_available, [...installing], [...setupRequests]]);
+    const latestSetup = new Map();
+    for (const job of jobs) {
+      if (job.kind === 'setup' && !latestSetup.has(job.engine)) latestSetup.set(job.engine, job);
+    }
+    const signature = JSON.stringify([catalog.engines, catalog.ffmpeg_available,
+      [...latestSetup], [...setupRequests], [...cancelRequests]]);
     if (signature === setupSignature) return;
     setupSignature = signature;
     const previous = new Map([...target.querySelectorAll('select[data-engine]')].map(select => [select.dataset.engine, select.value]));
+    const focused = target.contains(document.activeElement) ? document.activeElement.dataset.setupControl : '';
     target.replaceChildren();
     if (catalog.ffmpeg_available === false) {
       target.append(element('p', 'queue-status error', 'Mymio’s audio tools need repair. Use the setup or repair action in the Mymio launcher.'));
     }
     for (const [id, name, description] of descriptions) {
       const engine = catalog.engines?.[id];
-      const setupJob = installing.get(id);
-      const settingUp = Boolean(setupJob) || setupRequests.has(id);
+      const setupJob = latestSetup.get(id);
+      const running = setupJob && active.has(setupJob.status);
+      const cancelling = running && (cancelRequests.has(setupJob.id) || setupJob.status === 'cancelling');
+      const settingUp = running || setupRequests.has(id);
       const section = element('section', 'engine');
       const heading = element('div', 'engine-head');
-      const readiness = settingUp ? 'Preparing' : engine?.ready ? 'Ready' : 'Setup needed';
+      const readiness = cancelling ? 'Cancelling' : running ? statuses[setupJob.status] :
+        settingUp ? 'Preparing' : engine?.ready ? 'Ready' : 'Setup needed';
       heading.append(element('h3', '', engine?.label || name), element('span', engine?.ready && !settingUp ? 'badge ready' : 'badge', readiness));
       section.append(heading, element('p', '', description));
-      if (setupJob?.message || engine?.message) section.append(element('p', '', setupJob?.message || engine.message));
+      const message = running ? setupJob.message : engine?.message;
+      if (message) section.append(element('p', '', message));
+      if (!settingUp && (setupJob?.status === 'failed' || setupJob?.status === 'cancelled')) {
+        const result = setupJob.status === 'failed' ? 'Last setup failed.' : 'Last setup was cancelled.';
+        const detail = [result, setupJob.message].filter(Boolean).join(' ');
+        section.append(element('p', setupJob.status === 'failed' ? 'form-status error' : 'input-note', detail));
+      }
       if (engine?.download_size_label) section.append(element('p', '', 'Download size ' + engine.download_size_label));
       else if (!engine?.model_ready && engine?.download_gb > 0) {
         const size = engine.download_gb >= 1 ? engine.download_gb + ' GB' : Math.round(engine.download_gb * 1024) + ' MB';
@@ -210,6 +239,11 @@ export function attachQueue(updateCatalog) {
         if (Number.isFinite(setupJob?.progress)) progress.value = Math.max(0, Math.min(100, setupJob.progress));
         progress.setAttribute('aria-label', (engine?.label || name) + ' setup progress');
         section.append(progress);
+        if (running && setupJob.status !== 'cancelling') {
+          const cancel = cancelButton(setupJob, 'setup for ' + (engine?.label || name), 'setup-status');
+          cancel.dataset.setupControl = id + '-cancel';
+          section.append(cancel);
+        }
       }
       const devices = deviceOptions(engine);
       if (engine && engine.can_setup !== false && (!engine.ready || devices.length > 1)) {
@@ -217,12 +251,14 @@ export function attachQueue(updateCatalog) {
         const label = element('label', '', 'Device');
         const select = element('select');
         select.dataset.engine = id;
+        select.dataset.setupControl = id + '-device';
         devices.forEach(([value, title]) => select.add(new Option(title, value)));
         const selected = previous.get(id) || engine.device;
         if (devices.some(([value]) => value === selected)) select.value = selected;
         const action = engine.ready ? 'Change device for ' : 'Set up ';
         const install = element('button', 'button secondary', settingUp ? 'Preparing…' : engine.ready ? 'Change device' : 'Set up model');
         install.type = 'button';
+        install.dataset.setupControl = id + '-install';
         select.disabled = settingUp;
         const updateButton = () => { install.disabled = settingUp || (engine.ready && select.value === engine.device); };
         select.addEventListener('change', updateButton);
@@ -235,6 +271,11 @@ export function attachQueue(updateCatalog) {
       }
       target.append(section);
     }
+    if (focused) {
+      const control = [...target.querySelectorAll('[data-setup-control]')]
+        .find(item => item.dataset.setupControl === focused && !item.disabled);
+      (control || byId('setup').querySelector('button[type="submit"]'))?.focus({ preventScroll: true });
+    }
   }
 
   async function installEngine(id, device) {
@@ -244,8 +285,8 @@ export function attachQueue(updateCatalog) {
     status('setup-status', 'Preparing model setup…');
     try {
       await request('/engines/' + encodeURIComponent(id) + '/setup', { method: 'POST', body: { device } });
-      status('setup-status', 'Model setup has been queued. Follow its progress under Renders.');
-      await refresh();
+      status('setup-status', '');
+      await refreshAfterChange();
     } catch (error) {
       status('setup-status', error.message, true);
     } finally {
@@ -272,6 +313,9 @@ export function attachQueue(updateCatalog) {
       connection.className = connected ? 'connection online' : 'connection offline';
       if (queue.status === 'fulfilled') {
         jobs = Array.isArray(queue.value.jobs) ? queue.value.jobs : [];
+        for (const id of cancelRequests) {
+          if (!jobs.some(job => job.id === id && active.has(job.status))) cancelRequests.delete(id);
+        }
         renderJobs();
       }
       const error = !connected ? info.reason : queue.status === 'rejected' ? queue.reason : null;
@@ -283,6 +327,11 @@ export function attachQueue(updateCatalog) {
       if (activePage) timer = setTimeout(refresh, jobs.some(job => active.has(job.status)) ? 1400 : 6000);
     });
     return refreshRequest;
+  }
+
+  async function refreshAfterChange() {
+    if (refreshRequest) await refreshRequest;
+    return refresh();
   }
 
   byId('refresh').addEventListener('click', () => void refresh());
@@ -299,5 +348,5 @@ export function attachQueue(updateCatalog) {
     activePage = true;
     void refresh();
   });
-  return { refresh };
+  return { refresh: refreshAfterChange };
 }

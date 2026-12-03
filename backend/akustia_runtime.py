@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import closing
+from array import array
+from contextlib import closing, suppress
 from datetime import datetime, timezone
 import json
 from math import isfinite
+import os
 from pathlib import Path
 import re
 import shutil
@@ -25,6 +27,8 @@ from .adapters import Engines
 RATE = 48000
 MAX_DURATION = 600
 MAX_UPLOAD = 200 * 1024 * 1024
+MIN_GENERATION_DURATION = 10
+MAX_GENERATION_DURATION = 180
 ID = re.compile(r"[0-9a-f]{32}")
 LABELS = {
     "mix.wav": "Full mix",
@@ -66,6 +70,41 @@ def _frames(path: Path) -> int:
     return count
 
 
+def _pcm_ac_power(block: bytes) -> float:
+    samples = array("h", block)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    frames = len(samples) // 2
+    if not frames:
+        return 0.
+    # Per-channel AC energy excludes offsets and keeps panned vocals.
+    return max(sum(sample * sample for sample in channel) / frames -
+               (sum(channel) / frames) ** 2 for channel in (samples[::2], samples[1::2]))
+
+
+def _singing_start(path: Path, guide: Path, length: int, stop: Event) -> int:
+    """Find a sustained vocal entrance in the isolated 48 kHz stereo stem."""
+    block_frames = RATE // 5
+    levels = []
+    with wave.open(str(path)) as audio, wave.open(str(guide)) as mix:
+        available = audio.getnframes()
+        while block := audio.readframes(block_frames):
+            _check(stop)
+            vocal_power = _pcm_ac_power(block)
+            mix_power = _pcm_ac_power(mix.readframes(block_frames))
+            # Exclude low-level backing bleed even in a loud passage.
+            levels.append(vocal_power if vocal_power >= mix_power * .05 ** 2 else 0.)
+    # Require activity across three 200 ms slices within one second to
+    # ignore isolated clicks. Both floors discard quiet separation residue.
+    threshold = max(128 ** 2, max(levels, default=0.) / 100)
+    active = [level >= threshold for level in levels]
+    for index, heard in enumerate(active):
+        if heard and sum(active[index:index + 5]) >= 3:
+            before = RATE // 4
+            return min(max(0, available - length), max(0, index * block_frames - before))
+    raise ValueError("No clear singing was found in the generated guide. Add lyrics or describe a clear lead vocal, then try again.")
+
+
 def _gain(spec: dict, key: str) -> float:
     try:
         value = float(spec.get(key, 0))
@@ -74,6 +113,21 @@ def _gain(spec: dict, key: str) -> float:
     if not isfinite(value) or not -30 <= value <= 12:
         raise ValueError("Enter a gain between −30 dB and +12 dB.")
     return value
+
+
+def _copy_take(source: Path, target: Path) -> None:
+    def identity(file):
+        stat = os.fstat(file.fileno())
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+    try:
+        with source.open("rb") as take, target.open("xb") as snapshot:
+            before = identity(take)
+            shutil.copyfileobj(take, snapshot)
+            if before != identity(take):
+                raise ValueError("The My Voices recording changed while this job was being prepared. Submit it again.")
+    except FileNotFoundError as error:
+        raise ValueError("The My Voices recording was removed. Choose another recording and submit again.") from error
 
 
 class Runtime:
@@ -103,10 +157,17 @@ class Runtime:
                     state.update(status="failed", phase="interrupted", progress=None, updated_at=_now(),
                                  message="Mymio closed before this job finished. Submit the job again.")
                     db.execute("UPDATE jobs SET state=? WHERE id=?", (json.dumps(state), identifier))
+                if ID.fullmatch(identifier):
+                    with suppress(OSError):
+                        self._take_snapshot(identifier).unlink(missing_ok=True)
         self.queue = asyncio.Queue()
         self.runner: asyncio.Task | None = None
         self.stops: dict[str, Event] = {}
         self.closed = False
+
+    def set_ffmpeg(self, ffmpeg: str | None) -> None:
+        self.ffmpeg = ffmpeg
+        self.engines.ffmpeg = ffmpeg
 
     def _db(self):
         return sqlite3.connect(self.database, timeout=10)
@@ -137,6 +198,7 @@ class Runtime:
                        for identifier, name, created, frames in db.execute(
                            "SELECT id, name, created_at, frames FROM uploads ORDER BY created_at DESC")]
         return {"engines": self.engines.catalog(), "uploads": uploads, "ffmpeg": bool(self.ffmpeg),
+                "min_duration": MIN_GENERATION_DURATION, "max_duration": MAX_GENERATION_DURATION,
                 "modes": ["music", "vocals", "replace"]}
 
     def _upload(self, identifier: str) -> Path:
@@ -187,10 +249,16 @@ class Runtime:
                         process.kill()
                         process.wait()
 
-    def _wav(self, source: Path, target: Path, stop: Event, length: int | None = None) -> int:
+    def _wav(self, source: Path, target: Path, stop: Event, length: int | None = None, *, start_sample=0, fade_end=False) -> int:
         filters = ["aresample=48000"]
+        if start_sample:
+            filters.extend([f"atrim=start_sample={start_sample}", "asetpts=PTS-STARTPTS",
+                            f"afade=t=in:nb_samples={RATE // 20}"])
         if length is not None:
             filters.extend([f"apad=whole_len={length}", f"atrim=end_sample={length}"])
+            if fade_end:
+                fade = RATE // 20
+                filters.append(f"afade=t=out:start_sample={length - fade}:nb_samples={fade}")
         self._media([
             "-protocol_whitelist", "file,pipe", "-format_whitelist", AUDIO_FORMATS,
             "-i", source, "-map", "0:a:0", "-vn", "-sn", "-dn",
@@ -223,12 +291,18 @@ class Runtime:
                 raise
         return {"id": identifier, "name": name, "duration": count / RATE, "created_at": created}
 
-    def _enqueue(self, kind: str, run, *, engine: str | None = None) -> dict:
+    def _check_capacity(self) -> None:
         if self.closed:
             raise RuntimeError("Akustia is closing. Reopen the workspace to submit another job.")
         if len(self.stops) >= 8:
             raise RuntimeError("Up to eight Akustia jobs can wait or run at once.")
-        identifier = uuid4().hex
+
+    def _take_snapshot(self, identifier: str) -> Path:
+        return self.work / (identifier + "-reference.wav")
+
+    def _enqueue(self, kind: str, run, *, engine: str | None = None, identifier: str | None = None) -> dict:
+        self._check_capacity()
+        identifier = identifier or uuid4().hex
         state = {"id": identifier, "kind": kind, "status": "queued", "phase": "Queued",
                  "message": "Waiting for the audio worker.", "progress": None, "artifacts": [],
                  "created_at": _now()}
@@ -256,6 +330,7 @@ class Runtime:
         return self._enqueue("setup", install, engine=engine)
 
     async def submit(self, spec: dict, reference: Path | None = None) -> dict:
+        self._check_capacity()
         spec = dict(spec)
         kind = spec.get("kind")
         voice = spec.get("voice", "designed")
@@ -287,8 +362,9 @@ class Runtime:
                 raise ValueError("Enter a musical prompt or lyrics.")
             if not source:
                 duration = spec.get("duration", 30)
-                if isinstance(duration, bool) or not isinstance(duration, (float, int)) or not 5 <= duration <= 180:
-                    raise ValueError("Choose a duration between 5 and 180 seconds.")
+                if (isinstance(duration, bool) or not isinstance(duration, (float, int)) or
+                        not MIN_GENERATION_DURATION <= duration <= MAX_GENERATION_DURATION):
+                    raise ValueError("Choose a duration between 10 and 180 seconds.")
                 spec["duration"] = duration
             if kind == "vocals":
                 spec["instrumental"] = False
@@ -307,8 +383,31 @@ class Runtime:
         missing = [ENGINE_NAMES[engine] for engine in required if engine not in ready]
         if missing:
             raise ValueError("Set up " + ", ".join(missing) + " before starting this job.")
-        return self._enqueue(kind, lambda work, report, stop:
-                             self._render(spec, work, reference, source, replacement, report, stop))
+        identifier = uuid4().hex
+        snapshot = self._take_snapshot(identifier) if reference is not None else None
+        try:
+            if snapshot is not None:
+                # Join the copy before cancellation can release its workspace.
+                copy_task = asyncio.create_task(asyncio.to_thread(_copy_take, reference, snapshot))
+                try:
+                    await asyncio.shield(copy_task)
+                except asyncio.CancelledError:
+                    while not copy_task.done():
+                        try:
+                            await asyncio.shield(copy_task)
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                    if not copy_task.cancelled():
+                        copy_task.exception()
+                    raise
+            return self._enqueue(kind, lambda work, report, stop:
+                                 self._render(spec, work, snapshot, source, replacement, report, stop),
+                                 identifier=identifier)
+        except BaseException:
+            if snapshot is not None:
+                with suppress(OSError):
+                    snapshot.unlink(missing_ok=True)
+            raise
 
     async def cancel(self, job_id: str) -> dict:
         state = self._job(job_id)
@@ -332,6 +431,8 @@ class Runtime:
             try:
                 await asyncio.to_thread(self._execute, state, run, stop)
             finally:
+                with suppress(OSError):
+                    self._take_snapshot(identifier).unlink(missing_ok=True)
                 self.stops.pop(identifier, None)
                 self.queue.task_done()
 
@@ -392,6 +493,7 @@ class Runtime:
     def _render(self, spec, work, reference, source, replacement, report, stop):
         out = work / "out"
         kind = spec["kind"]
+        generated_vocals = kind == "vocals" and source is None
         assets = []
 
         def meter(start, end):
@@ -402,16 +504,16 @@ class Runtime:
 
         if kind != "replace" and source is None:
             generated = work / "generated.wav"
+            frames = round(spec["duration"] * RATE)
             report("Generating music", 2, "Creating a performance with the local model.")
             self.engines.music(spec, generated, meter(2, 88 if kind == "music" else 55), stop)
             _check(stop)
             if kind == "music":
                 report("Exporting", 93, "Preparing the WAV download.")
-                self._wav(generated, out / "mix.wav", stop)
+                self._wav(generated, out / "mix.wav", stop, frames, fade_end=True)
                 return ["mix.wav"]
-            source = out / "guide.wav"
+            source = work / "full-guide.wav"
             self._wav(generated, source, stop)
-            assets.append(source.name)
             separate = True
         else:
             separate = kind == "replace"
@@ -420,10 +522,26 @@ class Runtime:
             report("Separating vocals", 5 if kind == "replace" else 57, "Isolating the vocals and instrumental.")
             vocal_source, backing_source = self.engines.separate(
                 source, work / "stems", meter(6 if kind == "replace" else 58, 48 if kind == "replace" else 74), stop)
-            self._wav(backing_source, out / "backing.wav", stop, count)
-            if kind == "replace" or reference is not None:
-                self._wav(vocal_source, out / "original-vocals.wav", stop, count)
-                assets.append("original-vocals.wav")
+            if generated_vocals:
+                report("Finding singing", 75, "Keeping a section that includes the lead vocal.")
+                full_vocals = work / "full-vocals.wav"
+                self._wav(vocal_source, full_vocals, stop, count)
+                count = round(spec["duration"] * RATE)
+                start = _singing_start(full_vocals, source, count, stop)
+                guide = out / "guide.wav"
+                vocal_source = out / ("original-vocals.wav" if reference is not None else "vocals.wav")
+                window = {"start_sample": start, "fade_end": True}
+                self._wav(source, guide, stop, count, **window)
+                self._wav(backing_source, out / "backing.wav", stop, count, **window)
+                self._wav(full_vocals, vocal_source, stop, count, **window)
+                assets.append(guide.name)
+                if reference is not None:
+                    assets.append(vocal_source.name)
+            else:
+                self._wav(backing_source, out / "backing.wav", stop, count)
+                if kind == "replace" or reference is not None:
+                    self._wav(vocal_source, out / "original-vocals.wav", stop, count)
+                    assets.append("original-vocals.wav")
         else:
             vocal_source = source
         if replacement is not None:
@@ -432,16 +550,12 @@ class Runtime:
             report("Converting the vocal", 51 if kind == "replace" else 75,
                    "Keeping the guide's performance and applying the selected voice.")
             converted = work / "converted.wav"
-            voice_sample = work / "reference.wav"
-            try:
-                shutil.copyfile(reference, voice_sample)
-            except FileNotFoundError as error:
-                raise ValueError("The My Voices recording was removed. Choose another recording and submit again.") from error
-            self.engines.convert(vocal_source, voice_sample, converted, spec,
+            self.engines.convert(vocal_source, reference, converted, spec,
                                  meter(52 if kind == "replace" else 75, 89), stop)
             vocal_source = converted
         report("Exporting stems", 92, "Aligning the vocal to the source audio.")
-        self._wav(vocal_source, out / "vocals.wav", stop, count)
+        if vocal_source != out / "vocals.wav":
+            self._wav(vocal_source, out / "vocals.wav", stop, count)
         if not separate:
             return ["vocals.wav"]
         report("Mixing", 97, "Combining the backing and vocal without changing the song length.")

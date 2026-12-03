@@ -1,8 +1,10 @@
 import hashlib
+import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import threading
@@ -18,6 +20,13 @@ def silence(path):
     with wave.open(str(path), "wb") as stream:
         stream.setparams((1, 2, 44100, 0, "NONE", "not compressed"))
         stream.writeframes(bytes(4410 * 2))
+
+
+def music_fixture(path, *, biased=False):
+    with wave.open(str(path), "wb") as stream:
+        stream.setparams((2, 2, 48000, 0, "NONE", "not compressed"))
+        samples = (24000, 15000, 23000, 14700) if biased else (4000, 3000, -4000, -3000)
+        stream.writeframes(struct.pack("<4h", *samples) * 32768)
 
 
 class AssetResponse(io.BytesIO):
@@ -37,7 +46,7 @@ class AdapterTests(unittest.TestCase):
     def report(self, *_args):
         pass
 
-    def test_music_with_lyrics_preserves_unicode_and_seed_without_planning(self):
+    def test_music_with_lyrics_keeps_words_and_seed_in_the_planned_performance(self):
         with patch.object(self.engines, "_require"), patch.object(adapters, "_run") as process:
             def native(command, **kwargs):
                 request_path = Path(command[-1])
@@ -47,27 +56,52 @@ class AdapterTests(unittest.TestCase):
                 self.assertTrue(request["caption"])
                 self.assertEqual(request["output_format"], "wav16")
                 self.assertEqual(kwargs["env"]["GGML_BACKEND"], "CPU")
-                silence(request_path.with_name("request0.wav"))
+                if Path(command[0]).stem == "ace-lm":
+                    plan = {"lyrics": "Replace those words", "duration": 45, "audio_codes": "500,200"}
+                    request_path.with_name("request0.json").write_text(json.dumps(plan), encoding="utf-8")
+                else:
+                    self.assertEqual(request["duration"], 30)
+                    self.assertEqual(request["audio_codes"], "500,200")
+                    music_fixture(request_path.with_name("request00.wav"))
 
             process.side_effect = native
             target = self.home / "render" / "out.wav"
             self.engines.music({"lyrics": "Pójdę za tobą", "seed": 42}, target, self.report, self.stop)
             self.assertTrue(target.is_file())
-            self.assertEqual(process.call_count, 1)
+            self.assertEqual(process.call_count, 2)
 
     def test_song_without_lyrics_passes_planned_request_to_synth(self):
         with patch.object(self.engines, "_require"), patch.object(adapters, "_run") as process:
             def native(command, **_kwargs):
                 request_path = Path(command[-1])
+                request = json.loads(request_path.read_text(encoding="utf-8"))
                 if Path(command[0]).stem == "ace-lm":
-                    request_path.with_name("request0.json").write_text('{"lyrics":"Hello"}', encoding="utf-8")
+                    self.assertEqual(request["lm_mode"], "generate")
+                    self.assertEqual(request["vocal_language"], "")
+                    planned = {"lyrics":"Hello", "duration":26.24, "caption":"Unrelated", "audio_codes":"10,20", "bpm":120,
+                               "vocal_language":"en"}
+                    request_path.with_name("request0.json").write_text(json.dumps(planned), encoding="utf-8")
                 else:
                     self.assertEqual(request_path.name, "request0.json")
-                    silence(request_path.with_name("request00.wav"))
+                    self.assertEqual(request["caption"], "Acoustic guitar")
+                    self.assertEqual(request["duration"], 20)
+                    self.assertEqual(request["lyrics"], "Hello")
+                    self.assertEqual(request["vocal_language"], "en")
+                    self.assertEqual(request["bpm"], 120)
+                    self.assertEqual(request["audio_codes"], "10,20")
+                    music_fixture(request_path.with_name("request00.wav"))
 
             process.side_effect = native
-            self.engines.music({"prompt": "Acoustic guitar"}, self.home / "render.wav", self.report, self.stop)
+            self.engines.music({"prompt": "Acoustic guitar", "duration": 12}, self.home / "render.wav", self.report, self.stop)
             self.assertEqual(process.call_count, 2)
+
+    def test_distorted_music_is_rejected_before_publication(self):
+        with patch.object(self.engines, "_require"), patch.object(adapters, "_run") as process:
+            process.side_effect = lambda command, **_kwargs: music_fixture(Path(command[-1]).with_name("request0.wav"), biased=True)
+            target = self.home / "render.wav"
+            with self.assertRaisesRegex(RuntimeError, "silent or distorted music"):
+                self.engines.music({"instrumental": True}, target, self.report, self.stop)
+            self.assertFalse(target.exists())
 
     def test_conversion_uses_singing_checkpoint_and_does_not_request_gpu_from_vulkan(self):
         with patch.object(self.engines, "_require") as require, patch.object(adapters, "_run") as process:
@@ -102,6 +136,23 @@ class AdapterTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "invalid audio"):
                 self.engines.convert(self.home / "guide.wav", self.home / "take.wav", target, {}, self.report, self.stop)
             self.assertFalse(target.exists())
+
+    @unittest.skipUnless(importlib.util.find_spec("numpy") and importlib.util.find_spec("soundfile"),
+                         "requires the Seed-VC audio validation libraries")
+    def test_conversion_guard_rejects_finite_silent_and_clipped_audio(self):
+        path = self.home / "render.wav"
+        for samples, usable in [([0] * 2048, False), ([-32768] * 2048, False),
+                                ([32767, -32768] * 1024, False), ([4000, -4000] * 1024, True)]:
+            with wave.open(str(path), "wb") as stream:
+                stream.setparams((1, 2, 44100, 0, "NONE", "not compressed"))
+                stream.writeframes(struct.pack("<2048h", *samples))
+            command = [sys.executable, "-c", adapters.SEED_AUDIO_VALIDATION, str(path)]
+            options = dict(cwd=self.home, env=os.environ.copy(), stop=self.stop, label="Converted audio check", timeout=30)
+            if usable:
+                adapters._run(command, **options)
+            else:
+                with self.assertRaisesRegex(RuntimeError, "silent or severely distorted"):
+                    adapters._run(command, **options)
 
     def test_cpu_demucs_uses_the_scoped_checkpoint_launcher(self):
         with patch.object(self.engines, "_require"), patch.object(adapters, "_run") as process:
@@ -148,6 +199,17 @@ class AdapterTests(unittest.TestCase):
             self.assertFalse(self.engines._python_ready("seed-vc", "cpu"))
             self.engines._remember("seed-vc", "cpu")
             self.assertTrue(self.engines._python_ready("seed-vc", "cpu"))
+
+    def test_saved_gpu_preference_is_not_ready_after_device_disappears(self):
+        self.engines.runtime.mkdir()
+        self.engines._remember("demucs", "cuda")
+        with patch.object(self.engines, "_python_ready", return_value=True), \
+             patch.object(adapters, "_present", return_value=True), \
+             patch.object(adapters, "_cuda_available", return_value=False):
+            entry = next(item for item in self.engines.catalog() if item["id"] == "demucs")
+        self.assertEqual(entry["device"], "cuda")
+        self.assertFalse(entry["ready"])
+        self.assertIn("device is unavailable", entry["message"])
 
     def test_managed_ace_runtime_accepts_only_the_verified_flat_archive(self):
         self.engines.runtime.mkdir()

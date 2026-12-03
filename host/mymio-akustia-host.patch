@@ -1,5 +1,5 @@
 diff --git a/README.md b/README.md
-index 864348d4307493e0c4648b8a3a8d8f05bcf9a70b..4e7a622ceb185e552146ae3462fb795231bc1d14 100644
+index 864348d4307493e0c4648b8a3a8d8f05bcf9a70b..ca6a25bd934191edf3330ee7ea36b67c59a9d710 100644
 --- a/README.md
 +++ b/README.md
 @@ -1,4 +1,4 @@
@@ -19,7 +19,12 @@ index 864348d4307493e0c4648b8a3a8d8f05bcf9a70b..4e7a622ceb185e552146ae3462fb7952
  
  ### Windows (64-bit x64)
  
-@@ -28,6 +30,12 @@ Keep **Install OmniVoice and its multilingual voice model** selected if you want
+@@ -24,10 +26,16 @@ Mymio is a local toolkit for streaming, speech, and video editing.
+ 
+ ### First run
+ 
+-Keep **Install OmniVoice and its multilingual voice model** selected if you want speech or voice cloning. The first speech setup downloads several gigabytes. Start with the default processing settings. Open **My Voices** to record or import audio you have permission to use. Save it with its exact transcript and listen in **Speech sandbox** before using it live.
++Select **Install OmniVoice and its multilingual voice model** if you want speech synthesis in Mymio Live. The first speech setup downloads several gigabytes. Akustia installs its own music and singing models, and the workspace installer includes FFmpeg with either setup choice. Open **My Voices** to record or import audio you have permission to use.
  
  When Mymio is running, open [Live](http://127.0.0.1:8765/live/) or [Studio](http://127.0.0.1:8765/studio/) in your browser.
  
@@ -243,12 +248,75 @@ index 60418eecf99cdb9aa9ad7319bb2476bfc5846cd2..fea699fbbea80270b75148679d83b184
      processing:<>
        <nav className="settings-card-links" aria-label="Performance controls">{performancePanels.filter(panel=>advanced||!panel.advanced||panel.id===performance).map(panel=><a key={panel.id} href={`#${panel.id}`} aria-current={performance===panel.id?'location':undefined} onClick={event=>navigate(event,panel.id)}>{panel.label}</a>)}</nav>
        {!advanced&&performancePanels.find(panel=>panel.id===performance)?.advanced&&<div className="settings-advanced-destination"><p>These controls are available in Advanced view.</p><button className="button small" onClick={()=>setMode('advanced')}>Show advanced controls</button></div>}
+diff --git a/bootstrap/setup_gui.py b/bootstrap/setup_gui.py
+index e238bd41d834d9fd25a1366f39e0c8a827ec5145..9c5a2aea877df7efe4d7e60917d2678f71e16742 100644
+--- a/bootstrap/setup_gui.py
++++ b/bootstrap/setup_gui.py
+@@ -635,16 +635,16 @@ class Installer:
+             self.run([node, npm_cli, "ci" if (ROOT / "package-lock.json").exists() else "install", "--no-audit", "--no-fund"], env)
+             self.stage("Building your local workspace…")
+             self.run([node, npm_cli, "run", "build"], env)
++            self.stage("Preparing audio tools…")
++            ffmpeg = Path(self.run([PYTHON, "-c", "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())"]).strip())
++            bindir = RUNTIME / "bin"
++            bindir.mkdir(exist_ok=True)
++            ffmpeg_dest = bindir / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
++            if ffmpeg.resolve() != ffmpeg_dest.resolve():
++                shutil.copy2(ffmpeg, ffmpeg_dest)
+             fallback_notice = ""
+             if device is not None:
+                 device, fallback_notice = self._prepare_engine_packages(device)
+-                self.stage("Preparing audio tools…")
+-                ffmpeg = Path(self.run([PYTHON, "-c", "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())"]).strip())
+-                bindir = RUNTIME / "bin"
+-                bindir.mkdir(exist_ok=True)
+-                ffmpeg_dest = bindir / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+-                if ffmpeg.resolve() != ffmpeg_dest.resolve():
+-                    shutil.copy2(ffmpeg, ffmpeg_dest)
+                 self.stage("Preparing OmniVoice. Keep this window open…")
+                 self.run([PYTHON, "-m", "mymio_heart.prefetch", "--checkpoint-id", BASE_CHECKPOINT_ID])
+             write_installation_marker(self.install_engine, device or "uninstalled")
+diff --git a/bootstrap/test_install_guard.py b/bootstrap/test_install_guard.py
+index 314674dcd99be7a2fd5d1f9aeda68756fbe1e067..b605df86a8dd9f8a907a0a30c7b6385d21531404 100644
+--- a/bootstrap/test_install_guard.py
++++ b/bootstrap/test_install_guard.py
+@@ -76,8 +76,11 @@ class InstallGuardTests(unittest.TestCase):
+             if event[0] == 'done':
+                 self.assertTrue(guard.closed, 'The GUI must be able to launch its tray immediately.')
+             events.append(event)
+-        def dependency_step(*args, **kwargs):
++        def dependency_step(command, env=None):
+             self.assertFalse(guard.closed, 'Dependency changes must hold the exclusive lifecycle lock.')
++            if any('import imageio_ffmpeg' in str(argument) for argument in command):
++                return str(audio_tool)
++            self.assertNotIn('mymio_heart.prefetch', command)
+             return ''
+         with tempfile.TemporaryDirectory() as directory:
+             root = Path(directory)
+@@ -85,6 +88,8 @@ class InstallGuardTests(unittest.TestCase):
+             runtime.mkdir()
+             python = root / 'python'
+             python.touch()
++            audio_tool = root / 'packaged-ffmpeg'
++            audio_tool.write_bytes(b'FFmpeg fixture')
+             node = root / 'bin' / 'node'
+             npm = node.parent / ('node_modules/npm/bin/npm-cli.js' if os.name == 'nt' else '../lib/node_modules/npm/bin/npm-cli.js')
+             npm.parent.mkdir(parents=True)
+@@ -100,6 +105,8 @@ class InstallGuardTests(unittest.TestCase):
+             with patch('setup_gui.acquire_install_guard', return_value=guard), patch('setup_gui.ROOT', root), patch('setup_gui.RUNTIME', runtime), patch('setup_gui.PYTHON', python), patch('setup_gui.sys.version_info', (3, 11, 18)), patch('setup_gui.check_disk_space') as disk_check:
+                 setup.install()
+                 disk_check.assert_called_once_with(root, None)
++            installed_audio = runtime / 'bin' / ('ffmpeg.exe' if os.name == 'nt' else 'ffmpeg')
++            self.assertEqual(installed_audio.read_bytes(), audio_tool.read_bytes())
+         self.assertEqual([kind for kind, _ in events], ['done'])
+         self.assertTrue(guard.closed)
+         self.assertIsNone(setup.install_guard)
 diff --git a/core/mymio_heart/akustia_extension.py b/core/mymio_heart/akustia_extension.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..06088073430a35c76221e5092410f47128cb46f0
+index 0000000000000000000000000000000000000000..40a6c5ba4e561c64046016cf5ae0335edd1e2903
 --- /dev/null
 +++ b/core/mymio_heart/akustia_extension.py
-@@ -0,0 +1,276 @@
+@@ -0,0 +1,295 @@
 +"""Local host bridge for the official Akustia extension."""
 +
 +import asyncio
@@ -277,7 +345,7 @@ index 0000000000000000000000000000000000000000..06088073430a35c76221e5092410f471
 +logger = logging.getLogger(__name__)
 +UPLOAD_LIMIT = 200 * 1024 * 1024
 +MAX_UPLOAD_DURATION = 600
-+MIN_GENERATION_DURATION = 5
++MIN_GENERATION_DURATION = 10
 +MAX_GENERATION_DURATION = 180
 +Identifier = Annotated[str, Field(pattern=r'^[a-zA-Z0-9_-]{1,80}$')]
 +Engine = Literal['ace-step', 'demucs', 'seed-vc']
@@ -312,6 +380,7 @@ index 0000000000000000000000000000000000000000..06088073430a35c76221e5092410f471
 +        self.app = application
 +        self.site = None
 +        self.runtime = None
++        self.ffmpeg = None
 +        self.module = None
 +        self.lock = asyncio.Lock()
 +
@@ -334,7 +403,8 @@ index 0000000000000000000000000000000000000000..06088073430a35c76221e5092410f471
 +        sys.modules[module_name] = module
 +        try:
 +            spec.loader.exec_module(module)
-+            return module_name, module.Runtime(self.home, ffmpeg_tool('ffmpeg', required=False))
++            ffmpeg = ffmpeg_tool('ffmpeg', required=False)
++            return module_name, module.Runtime(self.home, ffmpeg), ffmpeg
 +        except BaseException:
 +            self._unload(module_name)
 +            raise
@@ -346,18 +416,23 @@ index 0000000000000000000000000000000000000000..06088073430a35c76221e5092410f471
 +                sys.modules.pop(module, None)
 +
 +    async def ensure_runtime(self):
-+        if self.runtime is None:
++        if self.runtime is None or (not self.ffmpeg and hasattr(self.runtime, 'set_ffmpeg')):
 +            async with self.lock:
 +                if self.runtime is None:
 +                    site = self.app.state.extensions.site('akustia')
 +                    if site is None:
 +                        raise HTTPException(404, 'Install Akustia from Mymio Live → Settings → Extensions.')
 +                    try:
-+                        self.module, self.runtime = await asyncio.to_thread(self._load, site)
++                        self.module, self.runtime, self.ffmpeg = await asyncio.to_thread(self._load, site)
 +                    except Exception:
 +                        logger.exception('Akustia could not start.')
 +                        raise HTTPException(503, 'Akustia could not open. Check its installation in Extensions.') from None
 +                    self.site = site
++                elif not self.ffmpeg:
++                    ffmpeg = await asyncio.to_thread(ffmpeg_tool, 'ffmpeg', required=False)
++                    if ffmpeg:
++                        self.runtime.set_ffmpeg(ffmpeg)
++                        self.ffmpeg = ffmpeg
 +        return self.runtime
 +
 +    async def close(self):
@@ -373,7 +448,8 @@ index 0000000000000000000000000000000000000000..06088073430a35c76221e5092410f471
 +    # supplied by the browser. Keep only usable takes from the private library.
 +    with store.lock:
 +        references = {ref['id']: ref for ref in store.data.get('references', [])}
-+        root = (store.root / 'references').resolve()
++        root = store.root.resolve()
++        library = (root / 'references', root / 'reference-preparation')
 +        for profile in store.data.get('profiles', []):
 +            pending = set(profile.get('pending_speaker_references') or [])
 +            takes = {}
@@ -385,11 +461,8 @@ index 0000000000000000000000000000000000000000..06088073430a35c76221e5092410f471
 +                speaker = ref.get('speaker_check') or {}
 +                if speaker.get('status') == 'multiple_speakers' or speech_absent(speaker):
 +                    continue
-+                try:
-+                    path = Path(ref.get('path') or store.file('references', identifier, 'wav')).resolve(strict=True)
-+                except (OSError, TypeError, ValueError):
-+                    continue
-+                if not path.is_relative_to(root) or path.suffix.lower() != '.wav' or not path.is_file():
++                path = _recording_path(ref, library, identifier)
++                if path is None:
 +                    continue
 +                duration = ref.get('duration')
 +                if isinstance(duration, (int, float)) and duration < 1:
@@ -400,6 +473,19 @@ index 0000000000000000000000000000000000000000..06088073430a35c76221e5092410f471
 +                }, path)
 +            if takes:
 +                yield profile['id'], profile.get('name', 'Voice'), takes
++
++
++def _recording_path(reference, library, identifier):
++    for candidate in (reference.get('path'), reference.get('original_path'), library[0] / f'{identifier}.wav'):
++        if not candidate:
++            continue
++        try:
++            path = Path(candidate).resolve(strict=True)
++        except (OSError, RuntimeError, TypeError, ValueError):
++            continue
++        if path.suffix.lower() == '.wav' and path.is_file() and any(path.is_relative_to(folder) for folder in library):
++            return path
++    return None
 +
 +
 +def _profiles(store):
@@ -436,11 +522,12 @@ index 0000000000000000000000000000000000000000..06088073430a35c76221e5092410f471
 +
 +@router.get('/catalog')
 +async def catalog(request: Request):
-+    runtime = await _authorized(request).ensure_runtime()
++    extension = _authorized(request)
++    runtime = await extension.ensure_runtime()
 +    values = await asyncio.to_thread(runtime.catalog)
 +    profiles = await asyncio.to_thread(_profiles, request.app.state.store)
 +    return JSONResponse({
-+        'ffmpeg_available': bool(ffmpeg_tool('ffmpeg', required=False)),
++        'ffmpeg_available': bool(extension.ffmpeg),
 +        'min_duration': MIN_GENERATION_DURATION, 'max_duration': MAX_GENERATION_DURATION,
 +        'max_upload_duration': MAX_UPLOAD_DURATION, 'upload_limit': UPLOAD_LIMIT,
 +        **values, 'profiles': profiles,
@@ -1414,16 +1501,35 @@ index 0000000000000000000000000000000000000000..f6f33f481ce77ee7da794fd039bc092b
 +    if asset not in OVERLAY_ASSETS:
 +        raise HTTPException(404, 'This Trivioza broadcast file is unavailable.')
 +    return _overlay_file(request, asset)
+diff --git a/core/pyproject.toml b/core/pyproject.toml
+index 3b7ef792049b87fd6c1ecd1e711cfe1b509cbfb6..bef05a31b488373b1f621c4058e7c83f3a2e5e9e 100644
+--- a/core/pyproject.toml
++++ b/core/pyproject.toml
+@@ -10,11 +10,11 @@ requires-python = ">=3.11"
+ dependencies = [
+   "fastapi>=0.115,<1", "uvicorn[standard]>=0.34,<1",
+   "python-multipart>=0.0.20", "regex>=2024.11.6", "huggingface-hub>=1.31,<3", "num2words==0.5.14",
+-  "zeroconf>=0.154,<1"
++  "zeroconf>=0.154,<1", "imageio-ffmpeg==0.6.0", "scipy>=1.14,<2", "soundfile>=0.12,<1"
+ ]
+ 
+ [project.optional-dependencies]
+-engine = ["omnivoice @ https://github.com/k2-fsa/OmniVoice/archive/08be0b4ccbac3e13e374e86fbfead4b4cac343e2.zip", "torch==2.8.0", "torchaudio==2.8.0", "transformers==5.22.1", "huggingface-hub==2.4.0", "peft>=0.20,<0.21", "imageio-ffmpeg==0.6.0", "scipy>=1.14,<2"]
++engine = ["omnivoice @ https://github.com/k2-fsa/OmniVoice/archive/08be0b4ccbac3e13e374e86fbfead4b4cac343e2.zip", "torch==2.8.0", "torchaudio==2.8.0", "transformers==5.22.1", "huggingface-hub==2.4.0", "peft>=0.20,<0.21"]
+ test = ["pytest>=8", "httpx>=0.28"]
+ integrations = [
+   "python-socketio[asyncio-client]>=5.13,<6", "aiohttp>=3.11,<4", "websockets>=14,<18",
 diff --git a/core/tests/test_akustia_extension.py b/core/tests/test_akustia_extension.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..86e4f69fb2a98227ec3d3e1ab3f228c4687cae6f
+index 0000000000000000000000000000000000000000..ee3bb894da18811ebc61b86524d4e13c9b8ed3b1
 --- /dev/null
 +++ b/core/tests/test_akustia_extension.py
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,139 @@
 +"""Exercise the host's private My Voices and job boundary with a fixture runtime."""
 +
 +from fastapi.testclient import TestClient
 +
++from mymio_heart import akustia_extension
 +from mymio_heart.app import create_app
 +
 +
@@ -1437,9 +1543,13 @@ index 0000000000000000000000000000000000000000..86e4f69fb2a98227ec3d3e1ab3f228c4
 +        self.home = home
 +        home.mkdir(parents=True, exist_ok=True)
 +        self.rows = []
++        self.ffmpeg = ffmpeg
++
++    def set_ffmpeg(self, ffmpeg):
++        self.ffmpeg = ffmpeg
 +
 +    def catalog(self):
-+        return {'engines': {'music': {'ready': True, 'label': label}}}
++        return {'engines': {'music': {'ready': True, 'label': label}}, 'ffmpeg': bool(self.ffmpeg)}
 +
 +    def jobs(self):
 +        return self.rows
@@ -1474,27 +1584,34 @@ index 0000000000000000000000000000000000000000..86e4f69fb2a98227ec3d3e1ab3f228c4
 +"""
 +
 +
++def install_fixture(app, root):
++    package = root / 'extensions/akustia/package'
++    (package / 'site').mkdir(parents=True)
++    (package / 'backend').mkdir()
++    (package / 'site/index.html').write_text('Akustia fixture', encoding='utf-8')
++    (package / 'backend/akustia_runtime.py').write_text(STUB, encoding='utf-8')
++    (package / 'backend/adapters.py').write_text('label = "fixture engine"', encoding='utf-8')
++    app.state.extensions.active['akustia'] = ('0.1.0', package / 'site')
++
++
 +def test_installed_akustia_uses_only_the_selected_private_recording(tmp_path):
 +    app = create_app(tmp_path)
 +    with TestClient(app, base_url=ORIGIN, client=('127.0.0.1', 53400)) as client:
 +        assert client.get('/api/akustia/catalog').status_code == 404
-+        package = tmp_path / 'extensions/akustia/package'
-+        (package / 'site').mkdir(parents=True)
-+        (package / 'backend').mkdir()
-+        (package / 'site/index.html').write_text('Akustia fixture', encoding='utf-8')
-+        (package / 'backend/akustia_runtime.py').write_text(STUB, encoding='utf-8')
-+        (package / 'backend/adapters.py').write_text('label = "fixture engine"', encoding='utf-8')
-+        app.state.extensions.active['akustia'] = ('0.1.0', package / 'site')
++        install_fixture(app, tmp_path)
 +
 +        store = app.state.store
 +        good = store.file('references', 'take', 'wav')
 +        pending = store.file('references', 'later', 'wav')
 +        elsewhere = tmp_path / 'outside.wav'
-+        good.write_bytes(b'approved take')
++        prepared = tmp_path / 'reference-preparation' / 'balanced.wav'
++        prepared.parent.mkdir()
++        prepared.write_bytes(b'approved take')
++        good.write_bytes(b'original take')
 +        pending.write_bytes(b'unconfirmed voice')
 +        elsewhere.write_bytes(b'outside library')
 +        store.data['references'] = [
-+            {'id': 'take', 'path': str(good), 'duration': 6, 'language_id': 'pl'},
++            {'id': 'take', 'path': str(prepared), 'original_path': str(good), 'duration': 6, 'language_id': 'pl'},
 +            {'id': 'later', 'path': str(pending), 'duration': 12},
 +            {'id': 'elsewhere', 'path': str(elsewhere), 'duration': 10},
 +        ]
@@ -1526,6 +1643,27 @@ index 0000000000000000000000000000000000000000..86e4f69fb2a98227ec3d3e1ab3f228c4
 +        assert client.post('/api/akustia/engines/ace-step/setup', json={'device': 'cpu'}, headers=AUTH).status_code == 202
 +        assert client.post('/api/akustia/jobs/job1/cancel', headers=AUTH).json()['status'] == 'cancelled'
 +        assert 'akustia' not in store.data
++
++        prepared.unlink()
++        assert akustia_extension._select_reference(store, 'voice', 'take') == good
++
++
++def test_new_ffmpeg_is_applied_to_the_open_workspace(monkeypatch, tmp_path):
++    binary = tmp_path / 'ffmpeg'
++    monkeypatch.setattr(akustia_extension, 'ffmpeg_tool',
++                        lambda *_args, **_kwargs: str(binary) if binary.exists() else None)
++    app = create_app(tmp_path)
++    with TestClient(app, base_url=ORIGIN, client=('127.0.0.1', 53400)) as client:
++        install_fixture(app, tmp_path)
++        catalog = client.get('/api/akustia/catalog').json()
++        assert catalog['ffmpeg_available'] is catalog['ffmpeg'] is False
++        runtime = app.state.akustia.runtime
++
++        binary.touch()
++        catalog = client.get('/api/akustia/catalog').json()
++        assert catalog['ffmpeg_available'] is catalog['ffmpeg'] is True
++        assert app.state.akustia.runtime is runtime
++        assert runtime.ffmpeg == str(binary)
 diff --git a/core/tests/test_trivioza_extension.py b/core/tests/test_trivioza_extension.py
 new file mode 100644
 index 0000000000000000000000000000000000000000..ae8791212bd17fe87999248fa5fb8dd0ed41d1b7

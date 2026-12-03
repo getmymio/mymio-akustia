@@ -170,11 +170,16 @@ function updateCatalog(info, connected) {
     const signature = JSON.stringify(profiles);
     if (signature !== profileSignature) {
       profileSignature = signature;
-      const previous = profileSelect.value;
+      const previousProfile = profileSelect.value;
+      const previousReference = referenceSelect.value;
       profileSelect.replaceChildren(new Option(profiles.length ? 'Choose a profile' : 'No saved voices', ''));
       for (const profile of profiles) profileSelect.add(new Option(profile.name, profile.id));
-      profileSelect.value = profiles.some(profile => profile.id === previous) ? previous : '';
+      profileSelect.value = profiles.some(profile => profile.id === previousProfile) ? previousProfile : '';
       refreshReferences();
+      if (currentWork().profile && previousReference && (profileSelect.value !== previousProfile || referenceSelect.value !== previousReference)) {
+        byId('rights').checked = false;
+        status('Your selected reference changed. Review the recording and confirm permission again.');
+      }
     }
   }
   updateForm();
@@ -265,15 +270,23 @@ form.addEventListener('submit', async event => {
   }
   submitting = true;
   updateForm();
+  let submittingJob = false;
   try {
     if (current.source || current.replacement) status('Staging the audio on this computer…');
     if (current.source) body.source_id = await upload(current.source);
     if (current.replacement) body.replacement_id = await upload(current.replacement);
+    submittingJob = true;
     await request('/jobs', { method: 'POST', body });
     status('Added to the render queue.');
     await queue.refresh();
   } catch (error) {
-    status(error.message, true);
+    if (submittingJob && error.status === 404 && (current.source || current.replacement)) {
+      if (current.source) uploaded.delete(current.source);
+      if (current.replacement) uploaded.delete(current.replacement);
+      status('The staged audio is no longer available. Submit again to upload the selected files.', true);
+    } else {
+      status(error.message, true);
+    }
   } finally {
     submitting = false;
     updateForm();
