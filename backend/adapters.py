@@ -44,6 +44,7 @@ DEMUCS_URL = "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/" + DEMUC
 DEMUCS_SIZE = 84141911
 DEMUCS_SHA = "8726e21a993978c7ba086d3872e7608d7d5bfca646ca4aca459ffda844faa8b4"
 STAGES = {"ace-step": "Music generation", "demucs": "Vocal separation", "seed-vc": "Singing voice conversion"}
+PYTORCH_DISTRIBUTIONS = {"cpu": ("2.8.0", "0.23.0", "cpu"), "cuda": ("2.4.0", "0.19.0", "cu124")}
 
 
 @dataclass(frozen=True)
@@ -110,6 +111,44 @@ def load_cpu_whisper(*args, **kwargs):
 WhisperModel.from_pretrained = staticmethod(load_cpu_whisper)
 torch.backends.mps.is_available = lambda: False
 runpy.run_path('inference.py', run_name='__main__')
+"""
+SEED_AUDIO_VALIDATION = """
+import sys
+
+import numpy as np
+import soundfile as sf
+
+for block in sf.blocks(sys.argv[1], blocksize=65536, dtype='float32'):
+    if not np.isfinite(block).all():
+        sys.exit('AKUSTIA_NONFINITE_WAVE')
+"""
+CPU_ARITHMETIC_CHECK = """
+import os
+import sys
+
+import torch
+
+torch.set_num_threads(int(os.environ['OMP_NUM_THREADS']))
+samples = torch.ones((5000, 10)).transpose(0, 1)
+if torch.isfinite(samples).sum().item() != samples.numel() or samples.sum().item() != samples.numel():
+    sys.exit('AKUSTIA_CPU_ARITHMETIC_FAILED')
+"""
+# The checksum-pinned htdemucs archive stores one Demucs class and NumPy
+# metadata. Keep PyTorch's weights-only reader and authorize those exact
+# types only while this private CPU subprocess loads its model.
+DEMUCS_CPU_ENTRY = """
+from fractions import Fraction
+import os
+import runpy
+
+import numpy as np
+import torch
+from demucs.htdemucs import HTDemucs
+
+torch.set_num_threads(int(os.environ['OMP_NUM_THREADS']))
+checkpoint_types = [Fraction, np.dtype, np.core.multiarray.scalar, type(np.dtype('float64')), HTDemucs]
+with torch.serialization.safe_globals(checkpoint_types):
+    runpy.run_module('demucs', run_name='__main__')
 """
 
 
@@ -257,6 +296,10 @@ def _run(command: list[str], *, cwd: Path, env: dict[str, str], stop: threading.
         reader.join(timeout=2)
     if process.returncode:
         diagnostic = "".join(tail).lower()
+        if "akustia_nonfinite_wave" in diagnostic:
+            raise RuntimeError("The voice model returned invalid audio. Try a different clean recording and render again.")
+        if "akustia_cpu_arithmetic_failed" in diagnostic:
+            raise RuntimeError("The installed CPU audio libraries produced incorrect results. Repair this model in Akustia setup.")
         if "ggml_backend=" in diagnostic or "cuda is not available" in diagnostic:
             guidance = "The selected device is unavailable. Choose CPU in Akustia setup or check the GPU runtime."
         elif any(token in diagnostic for token in ("out of memory", "bad_alloc", "cannot allocate memory")):
@@ -331,8 +374,15 @@ class Engines:
     def _remember(self, engine: str, device: str) -> None:
         path = self._settings_path(engine)
         temporary = path.with_suffix(".tmp")
-        temporary.write_text(json.dumps({"device": device}), encoding="utf-8")
+        settings = {"device": device}
+        if engine != "ace-step":
+            settings["torch_version"] = PYTORCH_DISTRIBUTIONS[device][0]
+        temporary.write_text(json.dumps(settings), encoding="utf-8")
         temporary.replace(path)
+
+    def _python_ready(self, engine: str, device: str) -> bool:
+        expected = PYTORCH_DISTRIBUTIONS[device][0]
+        return self._python(engine, device).is_file() and self._settings(engine).get("torch_version") == expected
 
     def _device(self, engine: str, candidate: str | None = None) -> str:
         supported = ("cpu", "vulkan", "cuda") if engine == "ace-step" else ("cpu", "cuda")
@@ -385,7 +435,7 @@ class Engines:
                 missing_runtime = ("Install the local ACE-Step runner and compact models." if managed_ace and not external_ace
                                    else "Set AKUSTIA_ACE_BIN to a source-built ACE-Step runtime folder, then open setup again.")
             elif engine == "demucs":
-                runtime_ready = self._python(engine, device).is_file() and bool(self._settings(engine))
+                runtime_ready = self._python_ready(engine, device)
                 model_ready = _present(self._demucs_cache() / "hub/checkpoints" / DEMUCS_MODEL, DEMUCS_SIZE)
                 devices = ["cpu", "cuda"] if _cuda_available() else ["cpu"]
                 download_gb = 0.08
@@ -393,8 +443,7 @@ class Engines:
                 can_setup = True
                 missing_runtime = "Install the Demucs runtime and the vocal separation model."
             else:
-                runtime_ready = (self._python(engine, device).is_file() and (self._seed_dir() / "inference.py").is_file()
-                                 and bool(self._settings(engine)))
+                runtime_ready = self._python_ready(engine, device) and (self._seed_dir() / "inference.py").is_file()
                 model_ready = self._seed_models_ready()
                 devices = ["cpu", "cuda"] if _cuda_available() else ["cpu"]
                 download_gb = 2.49
@@ -510,10 +559,11 @@ class Engines:
                 report("setup", None, "Creating a private Python runtime for Akustia")
                 _run([base, "-m", "venv", str(python.parent.parent)], cwd=self.home, env=env, stop=stop,
                      label="Private Python environment setup", timeout=300)
-            revision = "cpu" if device == "cpu" else "cu124"
+            torch_version, vision_version, index = PYTORCH_DISTRIBUTIONS[device]
             report("setup", None, f"Installing the {device.upper()} audio libraries. This can take several minutes.")
-            _run([str(python), "-m", "pip", "install", "torch==2.4.0", "torchaudio==2.4.0", "torchvision==0.19.0",
-                  "--index-url", f"https://download.pytorch.org/whl/{revision}"], cwd=self.home, env=env, stop=stop,
+            _run([str(python), "-m", "pip", "install", f"torch=={torch_version}", f"torchaudio=={torch_version}",
+                  f"torchvision=={vision_version}", "--index-url", f"https://download.pytorch.org/whl/{index}"],
+                 cwd=self.home, env=env, stop=stop,
                  label="PyTorch setup")
             packages = ("demucs==4.0.1", "numpy==1.26.4", "soundfile==0.12.1") if engine == "demucs" else SEED_PACKAGES
             report("setup", None, f"Installing the {STAGES[engine].lower()} libraries")
@@ -523,8 +573,12 @@ class Engines:
                    "import torch, torchaudio, transformers, librosa, scipy, yaml, dac, munch, soundfile")
         if device == "cuda":
             imports += "; assert torch.cuda.is_available(), 'CUDA is not available'"
-        _run([str(python), "-c", imports], cwd=self.home, env=self._python_env(engine, device), stop=stop,
+        runtime_env = self._python_env(engine, device)
+        _run([str(python), "-c", imports], cwd=self.home, env=runtime_env, stop=stop,
              label=f"{STAGES[engine]} runtime check", timeout=180)
+        if device == "cpu":
+            _run([str(python), "-c", CPU_ARITHMETIC_CHECK], cwd=self.home, env=runtime_env, stop=stop,
+                 label="CPU audio runtime check", timeout=30)
         return python
 
     def _prepare_seed_source(self, report: Report, stop: threading.Event) -> None:
@@ -660,7 +714,8 @@ class Engines:
             if matched:
                 report("separation", min(99, int(matched[1])), "Separating the singing from the backing track")
 
-        _run([str(self._python(engine, device)), "-m", "demucs", "--name", "htdemucs", "--two-stems", "vocals",
+        invocation = ["-c", DEMUCS_CPU_ENTRY] if device == "cpu" else ["-m", "demucs"]
+        _run([str(self._python(engine, device)), *invocation, "--name", "htdemucs", "--two-stems", "vocals",
               "--device", device, "--shifts", "0", "--jobs", "0", "-o", str(directory), str(source.resolve())],
              cwd=self.home, env=self._python_env(engine, device), stop=stop, label="Demucs vocal separation", observe=observe)
         stems = directory / "htdemucs" / source.stem
@@ -706,4 +761,9 @@ class Engines:
             reference_name = reference.name.split(".", 1)[0]
             expected = directory / f"vc_{source_name}_{reference_name}_1.0_{steps}_0.7.wav"
             _check_cancel(stop)
-            _checked_wav(expected).replace(target)
+            _checked_wav(expected)
+            report("conversion", None, "Checking the converted audio before export")
+            _run([str(self._python(engine, device)), "-c", SEED_AUDIO_VALIDATION, str(expected)],
+                 cwd=self._seed_dir(), env=self._python_env(engine, device), stop=stop,
+                 label="Converted audio check", timeout=120)
+            expected.replace(target)

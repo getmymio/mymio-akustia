@@ -73,6 +73,9 @@ class AdapterTests(unittest.TestCase):
         with patch.object(self.engines, "_require") as require, patch.object(adapters, "_run") as process:
             def seed(command, **kwargs):
                 self.assertEqual(kwargs["env"]["HF_HUB_OFFLINE"], "1")
+                if command[1:3] == ["-c", adapters.SEED_AUDIO_VALIDATION]:
+                    self.assertTrue(Path(command[-1]).is_file())
+                    return
                 self.assertEqual(command[1:3], ["-c", adapters.SEED_CPU_ENTRY])
                 self.assertEqual(command[command.index("--f0-condition") + 1], "True")
                 self.assertEqual(command[command.index("--auto-f0-adjust") + 1], "False")
@@ -86,6 +89,32 @@ class AdapterTests(unittest.TestCase):
                                  {"device": "vulkan"}, self.report, self.stop)
             require.assert_called_once_with("seed-vc", "cpu")
             self.assertTrue(target.is_file())
+
+    def test_conversion_guard_leaves_invalid_audio_unpublished(self):
+        with patch.object(self.engines, "_require"), patch.object(adapters, "_run") as process:
+            def seed(command, **_kwargs):
+                if command[1:3] == ["-c", adapters.SEED_AUDIO_VALIDATION]:
+                    raise RuntimeError("The voice model returned invalid audio.")
+                silence(Path(command[command.index("--output") + 1]) / "vc_guide_take_1.0_30_0.7.wav")
+
+            process.side_effect = seed
+            target = self.home / "take.wav"
+            with self.assertRaisesRegex(RuntimeError, "invalid audio"):
+                self.engines.convert(self.home / "guide.wav", self.home / "take.wav", target, {}, self.report, self.stop)
+            self.assertFalse(target.exists())
+
+    def test_cpu_demucs_uses_the_scoped_checkpoint_launcher(self):
+        with patch.object(self.engines, "_require"), patch.object(adapters, "_run") as process:
+            def demucs(command, **_kwargs):
+                self.assertEqual(command[1:3], ["-c", adapters.DEMUCS_CPU_ENTRY])
+                out = Path(command[command.index("-o") + 1]) / "htdemucs" / "guide"
+                out.mkdir(parents=True)
+                silence(out / "vocals.wav")
+                silence(out / "no_vocals.wav")
+
+            process.side_effect = demucs
+            stems = self.engines.separate(self.home / "guide.wav", self.home / "stems", self.report, self.stop)
+            self.assertEqual([path.name for path in stems], ["vocals.wav", "no_vocals.wav"])
 
     def test_download_rejects_invalid_hash_and_removes_partial(self):
         target = self.home / "model"
@@ -109,6 +138,16 @@ class AdapterTests(unittest.TestCase):
                       stop=self.stop, label="Test process", timeout=5,
                       observe=lambda line: observed.append((line.strip(), threading.get_ident())))
         self.assertEqual(observed, [("stem progress", threading.get_ident())])
+
+    def test_previous_cpu_libraries_show_setup_needed_until_repaired(self):
+        self.engines.runtime.mkdir()
+        python = self.home / "isolated-python"
+        python.touch()
+        self.engines._settings_path("seed-vc").write_text(json.dumps({"device": "cpu"}), encoding="utf-8")
+        with patch.object(self.engines, "_python", return_value=python):
+            self.assertFalse(self.engines._python_ready("seed-vc", "cpu"))
+            self.engines._remember("seed-vc", "cpu")
+            self.assertTrue(self.engines._python_ready("seed-vc", "cpu"))
 
     def test_managed_ace_runtime_accepts_only_the_verified_flat_archive(self):
         self.engines.runtime.mkdir()

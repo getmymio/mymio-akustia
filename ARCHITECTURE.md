@@ -18,7 +18,7 @@ A speaking reference supplies identity. The model needs an actual singing guide 
 2. FFmpeg decodes uploads into 48 kHz stereo PCM, bounded to ten minutes and 200 MB per upload. The browser gets a local upload ID. For My Voices, Heart resolves the selected recording against the saved profile, checks that the take is still available, and blocks known multi-speaker or pending-review takes.
 3. The queue runs setup or inference in order. Setup pins the code and model versions, validates file sizes and checksums, and uses isolated environments. Setup downloads come from GitHub and the model publishers. Inference uses the files already on disk.
 4. Conversion conditions on a copy of the selected reference and carries over the guide’s pitch and tempo. Preserve the original track length when remixing. A supplied replacement starts at zero and is padded or trimmed to the source length. Its placement comes from the uploaded audio timeline.
-5. Apply vocal and backing gain independently and limit peaks before encoding the final mix. Keep the original and converted stems available for listening and editing. A failed or cancelled render leaves no finished artifacts.
+5. Check converted audio for invalid sample values before decoding it for the mix. Apply vocal and backing gain independently and limit peaks before encoding the final mix. Keep the original and converted stems available for listening and editing. A failed or cancelled render leaves no finished artifacts.
 
 ## Engines and compute
 
