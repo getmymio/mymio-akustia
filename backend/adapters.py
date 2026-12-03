@@ -92,11 +92,13 @@ SEED_PACKAGES = (
 # kernels are substantially slower in FP16. Keep the upstream source intact
 # and apply the precision override only in the isolated CPU subprocess.
 SEED_CPU_ENTRY = """
+import os
 import runpy
 
 import torch
 from transformers import WhisperModel
 
+torch.set_num_threads(int(os.environ['OMP_NUM_THREADS']))
 load_whisper = WhisperModel.from_pretrained
 
 

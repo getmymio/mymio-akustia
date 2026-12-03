@@ -22,7 +22,7 @@ A saved speaking sample supplies the voice’s timbre. The singing guide supplie
 
 - **ACE-Step** creates music and singing. The Windows x64 setup installs a CPU runner and about 3.3 GB of weights. A [source-built ACE-Step runner](https://github.com/ACE-Music/acestep.cpp) can enable Vulkan or CUDA. Set `AKUSTIA_ACE_BIN` to its executable folder. On macOS or Linux, supply your own ACE-Step build.
 - **Demucs** separates vocals from a mix. Its model is about 84 MB plus a dedicated PyTorch environment. [Demucs source](https://github.com/facebookresearch/demucs)
-- **Seed-VC** converts singing to the selected voice. Setup downloads the pinned source and about 2.5 GB of models, plus the isolated Python environment. CPU conversion can be slow. [Seed-VC source and license](https://github.com/Plachtaa/seed-vc)
+- **Seed-VC** converts singing to the selected voice. Setup downloads the pinned source and about 2.5 GB of models, plus the isolated Python environment. Even a short clip can take a few minutes to convert on CPU. [Seed-VC source and license](https://github.com/Plachtaa/seed-vc)
 
 Generated tracks can be 5 to 180 seconds. Uploaded audio can be up to 10 minutes and 200 MB per file. Models, uploads and results are stored in the `akustia` folder inside your Mymio data directory. Use audio and voice recordings you have permission to use.
 
