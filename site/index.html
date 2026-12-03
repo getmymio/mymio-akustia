@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Akustia · Mymio Live</title>
+  <link rel="stylesheet" href="./studio.css">
+  <script type="module" src="./studio.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="header-inner">
+      <a class="back" href="/live/settings/#extensions"><span aria-hidden="true">←</span> Extensions</a>
+      <span class="header-spacer"></span>
+      <span class="connection" id="connection" role="status">Connecting</span>
+      <button class="button secondary setup-link" type="button">Model setup</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <header class="workspace-header">
+      <div class="product-mark" aria-hidden="true">
+        <svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <path d="M7 23h4m4-6v14m6-20v26m6-32v38m6-25v12m6-7h3"/>
+        </svg>
+      </div>
+      <div>
+        <h1>Akustia</h1>
+        <p>Create music, make a vocal track, or give an existing recording a different vocal.</p>
+      </div>
+    </header>
+
+    <div class="work-grid">
+      <section class="composer" aria-label="Create audio">
+        <div class="tabs" role="tablist" aria-label="Audio workflow">
+          <button type="button" id="tab-music" role="tab" aria-controls="workflow" aria-selected="true" data-kind="music">Create music</button>
+          <button type="button" id="tab-vocals" role="tab" aria-controls="workflow" aria-selected="false" tabindex="-1" data-kind="vocals">Create vocals</button>
+          <button type="button" id="tab-replace" role="tab" aria-controls="workflow" aria-selected="false" tabindex="-1" data-kind="replace">Replace vocals</button>
+        </div>
+        <div id="workflow" role="tabpanel" aria-labelledby="tab-music" class="workflow">
+          <header class="composer-header">
+            <h2 id="workflow-heading">Create a track</h2>
+            <p id="workflow-description">Describe the sound you want and choose an instrumental or a song.</p>
+          </header>
+          <form id="render-form" novalidate>
+            <fieldset id="music-choice" class="compact">
+              <legend>Type of track</legend>
+              <div class="choice-set">
+                <label><input type="radio" name="music-style" value="instrumental" checked>Instrumental</label>
+                <label><input type="radio" name="music-style" value="song">Song with vocals</label>
+              </div>
+            </fieldset>
+
+            <div id="track-source" class="file-block" hidden>
+              <label class="input-label" for="source-file">Original track</label>
+              <input id="source-file" type="file" aria-describedby="source-limit" accept="audio/*,.wav,.mp3,.m4a,.flac,.aiff,.ogg,.opus">
+              <p id="source-limit" class="input-note upload-limit">Up to 10 minutes and 200 MB.</p>
+              <audio id="source-player" controls preload="metadata" aria-label="Listen to the original track" hidden></audio>
+            </div>
+
+            <fieldset id="voice-choice" class="compact" hidden>
+              <legend>Vocal source</legend>
+              <div class="choice-set" id="vocals-choices">
+                <label><input type="radio" name="vocal-style" value="designed" checked>Designed voice</label>
+                <label><input type="radio" name="vocal-style" value="profile">My Voices</label>
+              </div>
+              <div class="choice-set" id="replace-choices" hidden>
+                <label><input type="radio" name="replace-style" value="profile" checked>My Voices</label>
+                <label><input type="radio" name="replace-style" value="file">New vocal file</label>
+              </div>
+            </fieldset>
+
+            <div id="profile-fields" hidden>
+              <div class="field-grid">
+                <label><span id="profile-label">Voice profile</span>
+                  <select id="profile" aria-labelledby="profile-label">
+                    <option value="">Choose a profile</option>
+                  </select>
+                </label>
+                <label><span id="reference-label">Reference take</span>
+                  <select id="reference" aria-labelledby="reference-label" disabled>
+                    <option value="">Choose a reference</option>
+                  </select>
+                </label>
+              </div>
+              <div class="input-note profile-note">
+                <p id="profile-help">Choose a saved recording for the singer’s sound. Akustia uses the recording locally.</p>
+                <a href="/live/voices/">Open My Voices ↗</a>
+              </div>
+            </div>
+
+            <details id="guide-block" class="guide" hidden>
+              <summary>Use a recorded vocal guide</summary>
+              <p class="input-note">Optional. Upload an isolated vocal to keep its lyrics, melody and timing.</p>
+              <label class="input-label" for="guide-file">Dry vocal guide</label>
+              <input id="guide-file" type="file" aria-describedby="guide-limit" accept="audio/*,.wav,.mp3,.m4a,.flac,.aiff,.ogg,.opus">
+              <p id="guide-limit" class="input-note upload-limit">Up to 10 minutes and 200 MB.</p>
+              <audio id="guide-player" controls preload="metadata" aria-label="Listen to the dry vocal guide" hidden></audio>
+            </details>
+
+            <div id="replacement-block" class="file-block" hidden>
+              <label class="input-label" for="replacement-file">New vocal file</label>
+              <p class="input-note">Line up the isolated vocal with the original track from 0:00, including any silence before singing. Akustia matches the file length and keeps your timing.</p>
+              <input id="replacement-file" type="file" aria-describedby="replacement-limit" accept="audio/*,.wav,.mp3,.m4a,.flac,.aiff,.ogg,.opus">
+              <p id="replacement-limit" class="input-note upload-limit">Up to 10 minutes and 200 MB.</p>
+              <audio id="replacement-player" controls preload="metadata" aria-label="Listen to the new vocal" hidden></audio>
+            </div>
+
+            <label id="prompt-field"><span id="prompt-label">Describe your track</span>
+              <textarea id="prompt" maxlength="1200" rows="4" placeholder="Slow, warm synths with a steady beat and a soft bass line"></textarea>
+            </label>
+            <label id="lyrics-field" hidden>Lyrics <span class="optional">(optional)</span>
+              <textarea id="lyrics" maxlength="6000" rows="5" aria-describedby="lyrics-help" placeholder="[Verse]&#10;Type or paste your lyrics here…"></textarea>
+              <span id="lyrics-help" class="input-note">Leave this empty to generate lyrics from your description.</span>
+            </label>
+            <div id="duration-field" class="duration-field">
+              <label>Length
+                <span class="unit-input"><input id="duration" type="number" min="5" max="180" step="1" value="30"><span>sec</span></span>
+              </label>
+            </div>
+
+            <details id="advanced" class="advanced">
+              <summary>Render settings</summary>
+              <div id="seed-settings">
+                <label>Seed <span class="optional">(optional)</span>
+                  <input id="seed" type="number" min="0" max="2147483647" step="1" placeholder="Random">
+                </label>
+              </div>
+              <div id="mix-settings" class="field-grid" hidden>
+                <label>Vocal level
+                  <span class="unit-input"><input id="vocal-gain" type="number" min="-30" max="12" step="1" value="0"><span>dB</span></span>
+                </label>
+                <label>Backing level
+                  <span class="unit-input"><input id="backing-gain" type="number" min="-30" max="12" step="1" value="0"><span>dB</span></span>
+                </label>
+              </div>
+            </details>
+
+            <label id="rights-field" class="confirmation" hidden>
+              <input id="rights" type="checkbox"> I have permission to use this recording or voice.
+            </label>
+
+            <div class="requirements" id="requirements" hidden>
+              <p id="requirement-message"></p>
+              <button type="button" class="text-button setup-link">Open model setup ↗</button>
+            </div>
+
+            <p id="form-status" class="form-status" role="status" aria-live="polite" hidden></p>
+            <div class="form-actions">
+              <button id="render" type="submit" class="button primary" disabled>Generate music</button>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <aside class="renders" aria-labelledby="renders-heading">
+        <div class="renders-header">
+          <h2 id="renders-heading">Renders</h2>
+          <button id="refresh" class="text-button" type="button">Refresh</button>
+        </div>
+        <div id="queue-status" class="queue-status" role="status" hidden></div>
+        <p id="empty-jobs" class="empty-jobs">Finished audio and active jobs appear here.</p>
+        <div id="jobs" class="jobs"></div>
+      </aside>
+    </div>
+  </main>
+
+  <dialog id="setup" aria-labelledby="setup-title">
+    <div class="dialog-inner">
+      <header class="dialog-header">
+        <div>
+          <h2 id="setup-title">Model setup</h2>
+          <p>Each model is installed separately on this computer.</p>
+        </div>
+        <form method="dialog"><button class="button secondary" type="submit">Close</button></form>
+      </header>
+      <div id="setup-status" class="form-status" role="status" aria-live="polite" hidden></div>
+      <div id="setup-engines" class="engines"></div>
+    </div>
+  </dialog>
+</body>
+</html>

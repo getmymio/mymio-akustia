@@ -1,0 +1,90 @@
+name: Publish Akustia
+
+on:
+  push:
+    tags: ['v*']
+
+permissions: {}
+
+jobs:
+  windows-runtime:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ACE-Music/acestep.cpp
+          ref: ed53caf164e4492a5620b2e3f2264629cf66da24
+          submodules: recursive
+          persist-credentials: false
+      - name: Build the pinned Windows CPU tools
+        shell: pwsh
+        run: |
+          cmake -S . -B build -A x64 -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DGGML_BACKEND_DL=OFF -DGGML_CUDA=OFF -DGGML_VULKAN=OFF -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build --config Release --target ace-lm ace-synth --parallel 4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -Path native-package -ItemType Directory | Out-Null
+          foreach ($name in 'ace-lm.exe', 'ace-synth.exe') {
+            $path = Join-Path build/Release $name
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "$name was not built." }
+            & $path --help
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            Copy-Item -LiteralPath $path -Destination native-package
+          }
+          Copy-Item -LiteralPath LICENSE -Destination native-package/LICENSE-ACE.txt
+          Copy-Item -LiteralPath ggml/LICENSE -Destination native-package/LICENSE-GGML.txt
+          $yyjsonHeader = Get-Content -LiteralPath vendor/yyjson/yyjson.h -Raw
+          $yyjsonHeader.Substring(0, $yyjsonHeader.IndexOf('*/') + 2) | Set-Content -LiteralPath native-package/LICENSE-YYJSON.txt -Encoding utf8
+          Compress-Archive -Path native-package/* -DestinationPath akustia-ace-windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ace-windows-x64
+          path: akustia-ace-windows-x64.zip
+          if-no-files-found: error
+  release:
+    needs: windows-runtime
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: getmymio/mymio-app
+          ref: 3687ee26cde5833ed62211516ec608dd95be280a
+          path: host-sdk
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ace-windows-x64
+          path: dist
+      - name: Test and package
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          python -c 'import json,os; assert "v" + json.load(open("mymio-extension.json"))["version"] == os.environ["RELEASE_TAG"]'
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg
+          fi
+          python -m unittest discover -s backend
+          python scripts/package.py
+          python scripts/package_host.py host-sdk
+          python scripts/release_manifest.py
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            for name in akustia.zip mymio-akustia-host.zip akustia-ace-windows-x64.zip akustia-release.json; do
+              if ! gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name' | grep -Fxq "$name"; then
+                gh release upload "$GITHUB_REF_NAME" "dist/$name"
+              fi
+            done
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "Akustia $GITHUB_REF_NAME" --generate-notes dist/*
+          fi

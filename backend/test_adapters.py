@@ -1,0 +1,107 @@
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+import wave
+
+from backend import adapters
+
+
+def silence(path):
+    with wave.open(str(path), "wb") as stream:
+        stream.setparams((1, 2, 44100, 0, "NONE", "not compressed"))
+        stream.writeframes(bytes(4410 * 2))
+
+
+class AssetResponse(io.BytesIO):
+    headers = {}
+
+    def geturl(self):
+        return "https://huggingface.co/test"
+
+
+class AdapterTests(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.engines = adapters.Engines(self.home, None)
+        self.stop = threading.Event()
+
+    def report(self, *_args):
+        pass
+
+    def test_music_with_lyrics_preserves_unicode_and_seed_without_planning(self):
+        with patch.object(self.engines, "_require"), patch.object(adapters, "_run") as process:
+            def native(command, **kwargs):
+                request_path = Path(command[-1])
+                request = json.loads(request_path.read_text(encoding="utf-8"))
+                self.assertEqual(request["lyrics"], "Pójdę za tobą")
+                self.assertEqual(request["seed"], 42)
+                self.assertTrue(request["caption"])
+                self.assertEqual(request["output_format"], "wav16")
+                self.assertEqual(kwargs["env"]["GGML_BACKEND"], "CPU")
+                silence(request_path.with_name("request0.wav"))
+
+            process.side_effect = native
+            target = self.home / "render" / "out.wav"
+            self.engines.music({"lyrics": "Pójdę za tobą", "seed": 42}, target, self.report, self.stop)
+            self.assertTrue(target.is_file())
+            self.assertEqual(process.call_count, 1)
+
+    def test_song_without_lyrics_passes_planned_request_to_synth(self):
+        with patch.object(self.engines, "_require"), patch.object(adapters, "_run") as process:
+            def native(command, **_kwargs):
+                request_path = Path(command[-1])
+                if Path(command[0]).stem == "ace-lm":
+                    request_path.with_name("request0.json").write_text('{"lyrics":"Hello"}', encoding="utf-8")
+                else:
+                    self.assertEqual(request_path.name, "request0.json")
+                    silence(request_path.with_name("request00.wav"))
+
+            process.side_effect = native
+            self.engines.music({"prompt": "Acoustic guitar"}, self.home / "render.wav", self.report, self.stop)
+            self.assertEqual(process.call_count, 2)
+
+    def test_conversion_uses_singing_checkpoint_and_does_not_request_gpu_from_vulkan(self):
+        with patch.object(self.engines, "_require") as require, patch.object(adapters, "_run") as process:
+            def seed(command, **kwargs):
+                self.assertEqual(kwargs["env"]["HF_HUB_OFFLINE"], "1")
+                self.assertEqual(command[command.index("--f0-condition") + 1], "True")
+                self.assertEqual(command[command.index("--auto-f0-adjust") + 1], "False")
+                self.assertEqual(command[command.index("--fp16") + 1], "False")
+                self.assertEqual(Path(command[command.index("--checkpoint") + 1]).name, adapters.SEED_CHECKPOINT)
+                silence(Path(command[command.index("--output") + 1]) / "vc_sung_voice_1.0_30_0.7.wav")
+
+            process.side_effect = seed
+            target = self.home / "take.wav"
+            self.engines.convert(self.home / "sung.track.wav", self.home / "voice.wav", target,
+                                 {"device": "vulkan"}, self.report, self.stop)
+            require.assert_called_once_with("seed-vc", "cpu")
+            self.assertTrue(target.is_file())
+
+    def test_download_rejects_invalid_hash_and_removes_partial(self):
+        target = self.home / "model"
+        with patch.object(adapters, "urlopen", return_value=AssetResponse(b"bad")):
+            with self.assertRaisesRegex(RuntimeError, "checksum"):
+                adapters._download("https://huggingface.co/test", target, adapters.Weight("model", 3, "ff"),
+                                   self.report, self.stop)
+        self.assertFalse(target.exists())
+        self.assertFalse(target.with_suffix(".part").exists())
+
+        content = b"good"
+        with patch.object(adapters, "urlopen", return_value=AssetResponse(content)):
+            adapters._download("https://huggingface.co/test", target,
+                               adapters.Weight("model", 4, hashlib.sha256(content).hexdigest()), self.report, self.stop)
+        self.assertEqual(target.read_bytes(), content)
+
+    def test_process_report_is_delivered_on_calling_thread(self):
+        observed = []
+        adapters._run([sys.executable, "-c", "print('stem progress')"], cwd=self.home, env=os.environ.copy(),
+                      stop=self.stop, label="Test process", timeout=5,
+                      observe=lambda line: observed.append((line.strip(), threading.get_ident())))
+        self.assertEqual(observed, [("stem progress", threading.get_ident())])

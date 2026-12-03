@@ -1,0 +1,1679 @@
+diff --git a/README.md b/README.md
+index 864348d4307493e0c4648b8a3a8d8f05bcf9a70b..4e7a622ceb185e552146ae3462fb795231bc1d14 100644
+--- a/README.md
++++ b/README.md
+@@ -1,4 +1,4 @@
+-# Mymio
++# Mymio with Akustia support
+ 
+ Mymio is a local toolkit for streaming, speech, and video editing.
+ 
+@@ -8,7 +8,9 @@ Mymio is a local toolkit for streaming, speech, and video editing.
+ 
+ ## Download and install Mymio
+ 
+-[Download Mymio v0.2.2 (ZIP)](https://github.com/getmymio/mymio-app/archive/refs/tags/v0.2.2.zip). GitHub also lists the ZIP as **Source code (zip)** under **Assets** on the [Mymio release page](https://github.com/getmymio/mymio-app/releases/tag/v0.2.2).
++Download the **mymio-akustia-host.zip** from **Assets** in the [Akustia release](https://github.com/getmymio/mymio-akustia/releases/latest). Extract it to a new folder and follow the setup steps for your operating system. Use the same browser address shown by the launcher.
++
++This compatibility build is based on [Mymio v0.2.2](https://github.com/getmymio/mymio-app/releases/tag/v0.2.2). [Upstream source ZIP](https://github.com/getmymio/mymio-app/archive/refs/tags/v0.2.2.zip)
+ 
+ ### Windows (64-bit x64)
+ 
+@@ -28,6 +30,12 @@ Keep **Install OmniVoice and its multilingual voice model** selected if you want
+ 
+ When Mymio is running, open [Live](http://127.0.0.1:8765/live/) or [Studio](http://127.0.0.1:8765/studio/) in your browser.
+ 
++### Optional extensions
++
++In **Mymio Live**, open **Settings**, choose **Extensions**, and install **Akustia**. Open it from the same page and select **Model setup** to install the models for your task. [Akustia on GitHub](https://github.com/getmymio/mymio-akustia)
++
++In **Mymio Live**, open **Settings**, choose **Extensions**, and install **Trivioza** to host a Twitch chat quiz. The Trivioza control page provides the OBS Browser Source URL. Its question bank and scores stay in a separate local database. [Trivioza on GitHub](https://github.com/getmymio/mymio-trivioza)
++
+ ## Optional OBS audio filters
+ 
+ Larynx v0.1.0 is a separate preview for 64-bit Windows, tested with OBS Studio 33. [Larynx release page](https://github.com/getmymio/Larynx/releases/tag/v0.1.0)
+diff --git a/apps/web/src/components/extensions-settings.css b/apps/web/src/components/extensions-settings.css
+new file mode 100644
+index 0000000000000000000000000000000000000000..a7267e7986dc114d8e0b8a646411224b62fafead
+--- /dev/null
++++ b/apps/web/src/components/extensions-settings.css
+@@ -0,0 +1,19 @@
++.extensions-list{list-style:none;margin:0;padding:0}
++.extension-row{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:start;gap:16px;padding:19px 22px}
++.extension-row+.extension-row{border-top:1px solid var(--border)}
++.extension-icon{display:grid;place-items:center;width:42px;height:42px;border:1px solid var(--border);border-radius:8px;color:var(--accent)}
++.extension-content{min-width:0}
++.extension-heading,.extension-links,.extension-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px}
++.extension-heading h3{font-size:15px;line-height:1.55}
++.extension-status{color:var(--muted);font-size:12px}
++.extension-content p,.extensions-notice{margin:4px 0 0;font-size:13px;line-height:1.65}
++.extension-content .extension-message{color:var(--text);margin-top:8px}
++.extension-links{margin-top:8px;font-size:12px}
++.extension-links a{display:inline-flex;align-items:center;gap:3px;text-decoration:underline;text-underline-offset:3px}
++.extension-actions{justify-content:flex-end;min-height:38px}
++.extension-actions .button{white-space:nowrap}
++.extensions-notice{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:0;padding:18px 22px}
++@media(max-width:700px){
++  .extension-row{grid-template-columns:auto minmax(0,1fr);padding:16px;gap:12px}
++  .extension-actions{grid-column:2;justify-content:flex-start}
++}
+diff --git a/apps/web/src/components/extensions-settings.tsx b/apps/web/src/components/extensions-settings.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..48aee858cf5f507e4befa1edb2c24f24abf739e5
+--- /dev/null
++++ b/apps/web/src/components/extensions-settings.tsx
+@@ -0,0 +1,153 @@
++'use client';
++
++import {useCallback, useEffect, useRef, useState} from 'react';
++import {ArrowDownToLine, ArrowUpRight, Music, Trophy} from 'lucide-react';
++import {api} from '@/lib/api';
++import './extensions-settings.css';
++
++type ExtensionId = 'trivioza' | 'akustia';
++type ExtensionStatus = 'available' | 'bundled' | 'installing' | 'installed' | 'error';
++type Extension = {
++  id: ExtensionId;
++  name: string;
++  description: string;
++  repository: string;
++  website: string;
++  status: ExtensionStatus;
++  version: string | null;
++  message: string | null;
++  restart_required: boolean;
++  open_available?: boolean;
++  open_path: string;
++};
++
++const statusLabels: Record<ExtensionStatus, string> = {
++  available: 'Available', bundled: 'Built in', installing: 'Installing', installed: 'Installed', error: 'Install failed',
++};
++const installLabels: Record<ExtensionStatus, string> = {
++  available: 'Install', bundled: 'Install from GitHub', installing: 'Installing…', installed: 'Check for latest', error: 'Try again',
++};
++
++function errorMessage(error: unknown, fallback: string) {
++  return error instanceof Error ? error.message : fallback;
++}
++
++export function ExtensionsSettings() {
++  const [extensions, setExtensions] = useState<Extension[] | null>(null);
++  const [loadError, setLoadError] = useState('');
++  const [installErrors, setInstallErrors] = useState<Partial<Record<ExtensionId, string>>>({});
++  const [submitting, setSubmitting] = useState<ExtensionId | null>(null);
++  const loadRequest = useRef<AbortController | null>(null);
++  const installRequest = useRef<AbortController | null>(null);
++
++  const refresh = useCallback(async () => {
++    loadRequest.current?.abort();
++    const controller = new AbortController();
++    loadRequest.current = controller;
++    try {
++      const catalog = await api<{extensions: Extension[]}>('/api/extensions', {signal: controller.signal});
++      if (controller.signal.aborted) return;
++      setExtensions(catalog.extensions);
++      setLoadError('');
++    } catch (error) {
++      if (!controller.signal.aborted) setLoadError(errorMessage(error, 'Could not load extensions.'));
++    }
++  }, []);
++
++  useEffect(() => {
++    void refresh();
++    return () => {
++      loadRequest.current?.abort();
++      installRequest.current?.abort();
++    };
++  }, [refresh]);
++
++  const installing = (extensions ?? []).some(extension => extension.status === 'installing');
++  useEffect(() => {
++    if (!installing) return;
++    let timer: number;
++    let active = true;
++    async function poll() {
++      await refresh();
++      if (active) timer = window.setTimeout(poll, 1500);
++    }
++    timer = window.setTimeout(poll, 1500);
++    return () => {
++      active = false;
++      window.clearTimeout(timer);
++    };
++  }, [installing, refresh]);
++
++  async function install(extension: Extension) {
++    if (installRequest.current) return;
++    const controller = new AbortController();
++    installRequest.current = controller;
++    setSubmitting(extension.id);
++    setInstallErrors(previous => ({...previous, [extension.id]: undefined}));
++    try {
++      await api(`/api/extensions/${extension.id}/install`, {
++        method: 'POST',
++        headers: {'X-Mymio-Launchpad': '1'},
++        signal: controller.signal,
++      });
++      if (!controller.signal.aborted) {
++        setExtensions(previous => previous?.map(item => item.id === extension.id
++          ? {...item, status: 'installing', message: null} : item) ?? null);
++        await refresh();
++      }
++    } catch (error) {
++      if (!controller.signal.aborted) {
++        setInstallErrors(previous => ({
++          ...previous, [extension.id]: errorMessage(error, 'Could not start the installation. Try again.'),
++        }));
++      }
++    } finally {
++      if (!controller.signal.aborted) {
++        installRequest.current = null;
++        setSubmitting(null);
++      }
++    }
++  }
++
++  return <section className="panel extensions-panel" aria-label="Manage extensions">
++    {loadError && <div className="extensions-notice">
++      <p role="alert">{loadError}</p>
++      <button type="button" className="button small" onClick={() => void refresh()}>Try again</button>
++    </div>}
++    {!extensions && !loadError && <p className="extensions-notice" role="status">Checking your extensions…</p>}
++    {extensions?.length === 0 && <p className="extensions-notice" role="status">No extensions are available.</p>}
++    {Boolean(extensions?.length) && <ul className="extensions-list">
++      {extensions?.map(extension => {
++        const working = submitting === extension.id || extension.status === 'installing';
++        const ready = extension.open_available ?? (
++          extension.status === 'bundled' || extension.status === 'installed' || (extension.status === 'error' && extension.version !== null)
++        );
++        const open = ready && !extension.restart_required;
++        const installError = installErrors[extension.id];
++        const installLabel = working ? 'Installing…' : installLabels[extension.status];
++        return <li className="extension-row" key={extension.id} aria-labelledby={`extension-${extension.id}`}>
++          <div className="extension-icon">{extension.id === 'akustia' ? <Music size={21} aria-hidden="true"/> : <Trophy size={21} aria-hidden="true"/>}</div>
++          <div className="extension-content">
++            <div className="extension-heading">
++              <h3 id={`extension-${extension.id}`}>{extension.name}</h3>
++              <span className="extension-status" role="status">{working ? 'Installing' : extension.restart_required ? 'Restart required' : statusLabels[extension.status]}{extension.version && !working ? ` · ${extension.version}` : ''}</span>
++            </div>
++            <p>{extension.description}</p>
++            {(extension.message || extension.restart_required) && <p className="extension-message" role={extension.status === 'error' ? 'alert' : undefined}>{extension.message || 'Restart Mymio to open this extension.'}</p>}
++            {installError && <p className="extension-message" role="alert">{installError}</p>}
++            <div className="extension-links">
++              <a href={extension.website} aria-label={`About ${extension.name}`} target="_blank" rel="noreferrer">Website <ArrowUpRight size={13} aria-hidden="true"/></a>
++              <a href={extension.repository} aria-label={`${extension.name} on GitHub`} target="_blank" rel="noreferrer">GitHub <ArrowUpRight size={13} aria-hidden="true"/></a>
++            </div>
++          </div>
++          <div className="extension-actions">
++            {open && <a className="button primary small" href={extension.open_path} aria-label={`Open ${extension.name}`}>Open</a>}
++            {!extension.restart_required && <button type="button" className={`button small${open ? '' : ' primary'}`} disabled={working || Boolean(submitting)} aria-label={`${installLabel} ${extension.name}`} onClick={() => void install(extension)}>
++              {!working && extension.status !== 'installed' && <ArrowDownToLine size={15} aria-hidden="true"/>}{installLabel}
++            </button>}
++          </div>
++        </li>;
++      })}
++    </ul>}
++  </section>;
++}
+diff --git a/apps/web/src/components/settings-sections.tsx b/apps/web/src/components/settings-sections.tsx
+index 60418eecf99cdb9aa9ad7319bb2476bfc5846cd2..fea699fbbea80270b75148679d83b184853ee5c9 100644
+--- a/apps/web/src/components/settings-sections.tsx
++++ b/apps/web/src/components/settings-sections.tsx
+@@ -8,12 +8,14 @@ import {SpeechBackendSettings} from './speech-backend-settings';
+ import {OpenVinoTrialSettings} from './openvino-trial-settings';
+ import {SpeechExpressionSettings} from './speech-expression-settings';
+ import {ObservabilitySettings} from './observability-settings';
++import {ExtensionsSettings} from './extensions-settings';
+ import {GuidePreferenceSwitch} from './tours/tour-preference-switch';
+ import './settings-workflow.css';
+ import {AdvancedViewNotice,useInterfaceMode} from './interface-mode';
+ 
+ const sections=[
+   {id:'workspace-status',label:'Status & setup',description:'Check the local engine and find installation or repair help.'},
++  {id:'extensions',label:'Extensions',description:'Install and open optional workspaces from their GitHub releases.'},
+   {id:'processing',label:'Performance',description:'Choose your processor, then balance response time and memory use.'},
+   {id:'voice-expression',label:'Speech defaults',description:'Set shared speaking-style preferences. Each voice keeps its own recordings and generation settings.'},
+   {id:'local-data',label:'Data & privacy',description:'Understand what stays in your local workspace and what is stored in this browser.'},
+@@ -114,6 +116,7 @@ export function SettingsSections({connection,data,setup}:{connection:ReactNode;d
+       <div className="panel-header"><h2>Screen guides</h2></div>
+       <div className="panel-content"><GuidePreferenceSwitch/></div>
+     </section><details className="settings-more-controls" open={location.fragment==='setup-help'||undefined}><summary>Setup help</summary>{setup}</details></>,
++    extensions:<ExtensionsSettings/>,
+     processing:<>
+       <nav className="settings-card-links" aria-label="Performance controls">{performancePanels.filter(panel=>advanced||!panel.advanced||panel.id===performance).map(panel=><a key={panel.id} href={`#${panel.id}`} aria-current={performance===panel.id?'location':undefined} onClick={event=>navigate(event,panel.id)}>{panel.label}</a>)}</nav>
+       {!advanced&&performancePanels.find(panel=>panel.id===performance)?.advanced&&<div className="settings-advanced-destination"><p>These controls are available in Advanced view.</p><button className="button small" onClick={()=>setMode('advanced')}>Show advanced controls</button></div>}
+diff --git a/core/mymio_heart/akustia_extension.py b/core/mymio_heart/akustia_extension.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..06088073430a35c76221e5092410f47128cb46f0
+--- /dev/null
++++ b/core/mymio_heart/akustia_extension.py
+@@ -0,0 +1,276 @@
++"""Local host bridge for the official Akustia extension."""
++
++import asyncio
++import importlib.util
++import logging
++from pathlib import Path
++import sys
++import tempfile
++from typing import Annotated, Literal
++from uuid import uuid4
++
++from fastapi import APIRouter, HTTPException, Request
++from fastapi.responses import FileResponse, JSONResponse
++from pydantic import BaseModel, ConfigDict, Field
++from starlette.datastructures import UploadFile
++
++from .launchpad_network import desktop
++from .reference_comparison import speech_absent
++from .request_receipts import owned_thread
++from .storage import safe_id
++from .voice_import_source import ffmpeg_tool
++from .voice_samples import profile_samples
++
++
++router = APIRouter(prefix='/api/akustia', tags=['Akustia'])
++logger = logging.getLogger(__name__)
++UPLOAD_LIMIT = 200 * 1024 * 1024
++MAX_UPLOAD_DURATION = 600
++MIN_GENERATION_DURATION = 5
++MAX_GENERATION_DURATION = 180
++Identifier = Annotated[str, Field(pattern=r'^[a-zA-Z0-9_-]{1,80}$')]
++Engine = Literal['ace-step', 'demucs', 'seed-vc']
++
++
++class JobRequest(BaseModel):
++    model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
++    kind: Literal['music', 'vocals', 'replace']
++    prompt: Annotated[str, Field(max_length=1200)] = ''
++    lyrics: Annotated[str, Field(max_length=6000)] = ''
++    duration: Annotated[int, Field(ge=MIN_GENERATION_DURATION, le=MAX_GENERATION_DURATION)] = 30
++    instrumental: bool = False
++    voice: Literal['designed', 'profile'] = 'designed'
++    profile_id: Identifier | None = None
++    reference_id: Identifier | None = None
++    source_id: Identifier | None = None
++    replacement_id: Identifier | None = None
++    rights_confirmed: bool = False
++    vocal_gain_db: Annotated[float, Field(ge=-30, le=12)] = 0
++    backing_gain_db: Annotated[float, Field(ge=-30, le=12)] = 0
++    seed: Annotated[int, Field(ge=0, le=2147483647)] | None = None
++    device: Annotated[str, Field(max_length=32)] | None = None
++
++
++class SetupRequest(BaseModel):
++    model_config = ConfigDict(extra='forbid')
++    device: Annotated[str, Field(max_length=32)] = 'auto'
++
++
++class AkustiaExtension:
++    def __init__(self, application):
++        self.app = application
++        self.site = None
++        self.runtime = None
++        self.module = None
++        self.lock = asyncio.Lock()
++
++    @property
++    def home(self):
++        return self.app.state.store.root / 'akustia'
++
++    @property
++    def restart_required(self):
++        return self.site is not None and self.site != self.app.state.extensions.site('akustia')
++
++    def _load(self, site):
++        package = site.parent.resolve()
++        source = (package / 'backend/akustia_runtime.py').resolve(strict=True)
++        if not source.is_relative_to(package):
++            raise ValueError('The Akustia entry point is outside its installed package.')
++        module_name = f'_mymio_akustia_{uuid4().hex}'
++        spec = importlib.util.spec_from_file_location(module_name, source, submodule_search_locations=[str(source.parent)])
++        module = importlib.util.module_from_spec(spec)
++        sys.modules[module_name] = module
++        try:
++            spec.loader.exec_module(module)
++            return module_name, module.Runtime(self.home, ffmpeg_tool('ffmpeg', required=False))
++        except BaseException:
++            self._unload(module_name)
++            raise
++
++    @staticmethod
++    def _unload(name):
++        for module in tuple(sys.modules):
++            if module == name or module.startswith(name + '.'):
++                sys.modules.pop(module, None)
++
++    async def ensure_runtime(self):
++        if self.runtime is None:
++            async with self.lock:
++                if self.runtime is None:
++                    site = self.app.state.extensions.site('akustia')
++                    if site is None:
++                        raise HTTPException(404, 'Install Akustia from Mymio Live → Settings → Extensions.')
++                    try:
++                        self.module, self.runtime = await asyncio.to_thread(self._load, site)
++                    except Exception:
++                        logger.exception('Akustia could not start.')
++                        raise HTTPException(503, 'Akustia could not open. Check its installation in Extensions.') from None
++                    self.site = site
++        return self.runtime
++
++    async def close(self):
++        if self.runtime is not None:
++            try:
++                await self.runtime.close()
++            finally:
++                self._unload(self.module)
++
++
++def _voice_references(store):
++    # Resolve recording identities through the current profile, never a path
++    # supplied by the browser. Keep only usable takes from the private library.
++    with store.lock:
++        references = {ref['id']: ref for ref in store.data.get('references', [])}
++        root = (store.root / 'references').resolve()
++        for profile in store.data.get('profiles', []):
++            pending = set(profile.get('pending_speaker_references') or [])
++            takes = {}
++            for sample in profile_samples(profile):
++                identifier = sample['reference_id']
++                ref = references.get(identifier)
++                if not ref or identifier in pending:
++                    continue
++                speaker = ref.get('speaker_check') or {}
++                if speaker.get('status') == 'multiple_speakers' or speech_absent(speaker):
++                    continue
++                try:
++                    path = Path(ref.get('path') or store.file('references', identifier, 'wav')).resolve(strict=True)
++                except (OSError, TypeError, ValueError):
++                    continue
++                if not path.is_relative_to(root) or path.suffix.lower() != '.wav' or not path.is_file():
++                    continue
++                duration = ref.get('duration')
++                if isinstance(duration, (int, float)) and duration < 1:
++                    continue
++                takes[identifier] = ({
++                    'id': identifier, 'label': sample.get('label') or ref.get('name') or 'Recording',
++                    'duration': duration, 'language': sample.get('language_id') or ref.get('language_id'),
++                }, path)
++            if takes:
++                yield profile['id'], profile.get('name', 'Voice'), takes
++
++
++def _profiles(store):
++    return [{'id': identifier, 'name': name, 'samples': [entry[0] for entry in takes.values()]}
++            for identifier, name, takes in _voice_references(store)]
++
++
++def _select_reference(store, profile_id, reference_id):
++    if profile_id and reference_id:
++        for identifier, _, takes in _voice_references(store):
++            if identifier == profile_id and reference_id in takes:
++                return takes[reference_id][1]
++    raise HTTPException(422, 'Choose an available recording from the selected My Voices profile.')
++
++
++def _authorized(request, *, changing=False):
++    origins = request.headers.getlist('origin')
++    if (not desktop(request) or (changing and request.headers.get('x-mymio-launchpad') != '1') or
++            origins and (len(origins) != 1 or origins[0] not in request.app.state.allowed_origins)):
++        raise HTTPException(403, 'Open Akustia in Mymio Live on this computer.')
++    return request.app.state.akustia
++
++
++def _problem(error):
++    if isinstance(error, FileNotFoundError):
++        return HTTPException(404, 'That Akustia recording or result is no longer available.')
++    if isinstance(error, ValueError):
++        return HTTPException(422, str(error))
++    if isinstance(error, RuntimeError):
++        return HTTPException(409, str(error))
++    logger.warning('Akustia storage operation failed.', exc_info=True)
++    return HTTPException(503, 'Akustia could not read or save the audio. Check available disk space and try again.')
++
++
++@router.get('/catalog')
++async def catalog(request: Request):
++    runtime = await _authorized(request).ensure_runtime()
++    values = await asyncio.to_thread(runtime.catalog)
++    profiles = await asyncio.to_thread(_profiles, request.app.state.store)
++    return JSONResponse({
++        'ffmpeg_available': bool(ffmpeg_tool('ffmpeg', required=False)),
++        'min_duration': MIN_GENERATION_DURATION, 'max_duration': MAX_GENERATION_DURATION,
++        'max_upload_duration': MAX_UPLOAD_DURATION, 'upload_limit': UPLOAD_LIMIT,
++        **values, 'profiles': profiles,
++    }, headers={'Cache-Control': 'no-store'})
++
++
++@router.post('/uploads', status_code=201)
++async def upload(request: Request):
++    extension = _authorized(request, changing=True)
++    runtime = await extension.ensure_runtime()
++    size = request.headers.get('content-length')
++    if size and size.isdigit() and int(size) > UPLOAD_LIMIT + 1024 * 1024:
++        raise HTTPException(413, 'Choose an audio file smaller than 200 MB.')
++    async with request.form(max_files=1, max_fields=1) as form:
++        audio = form.get('audio')
++        if not isinstance(audio, UploadFile):
++            raise HTTPException(422, 'Choose an audio file to upload.')
++        name = (audio.filename or 'Recording.wav').replace('\x5c', '/').rsplit('/', 1)[-1][:160]
++        try:
++            with tempfile.TemporaryDirectory(prefix='input-', dir=extension.home) as temporary:
++                staged = Path(temporary) / 'audio'
++                total = 0
++                with staged.open('wb') as target:
++                    while chunk := await audio.read(256 * 1024):
++                        total += len(chunk)
++                        if total > UPLOAD_LIMIT:
++                            raise HTTPException(413, 'Choose an audio file smaller than 200 MB.')
++                        await asyncio.to_thread(target.write, chunk)
++                return await owned_thread(runtime.import_upload, staged, name)
++        except (OSError, ValueError, RuntimeError) as error:
++            raise _problem(error) from None
++
++
++@router.get('/jobs')
++async def jobs(request: Request):
++    runtime = await _authorized(request).ensure_runtime()
++    return JSONResponse({'jobs': await asyncio.to_thread(runtime.jobs)}, headers={'Cache-Control': 'no-store'})
++
++
++@router.post('/jobs', status_code=202)
++async def submit(payload: JobRequest, request: Request):
++    runtime = await _authorized(request, changing=True).ensure_runtime()
++    reference = None
++    if payload.voice == 'profile' and payload.kind != 'music' and not payload.replacement_id:
++        reference = await asyncio.to_thread(
++            _select_reference, request.app.state.store, payload.profile_id, payload.reference_id,
++        )
++    try:
++        return await runtime.submit(payload.model_dump(exclude_none=True), reference)
++    except (OSError, ValueError, RuntimeError) as error:
++        raise _problem(error) from None
++
++
++@router.post('/engines/{engine}/setup', status_code=202)
++async def setup(engine: Engine, payload: SetupRequest, request: Request):
++    runtime = await _authorized(request, changing=True).ensure_runtime()
++    try:
++        return await runtime.setup(engine, payload.device)
++    except (OSError, ValueError, RuntimeError) as error:
++        raise _problem(error) from None
++
++
++@router.post('/jobs/{job_id}/cancel')
++async def cancel(job_id: Identifier, request: Request):
++    runtime = await _authorized(request, changing=True).ensure_runtime()
++    try:
++        return await runtime.cancel(job_id)
++    except (OSError, ValueError, RuntimeError) as error:
++        raise _problem(error) from None
++
++
++@router.get('/jobs/{job_id}/assets/{name}')
++async def asset(job_id: Identifier, name: str, request: Request, download: bool = False):
++    runtime = await _authorized(request).ensure_runtime()
++    try:
++        path = await asyncio.to_thread(runtime.asset, safe_id(job_id), name)
++        if not path.is_file():
++            raise FileNotFoundError
++    except (OSError, ValueError, RuntimeError) as error:
++        raise _problem(error) from None
++    return FileResponse(
++        path, filename=path.name if download else None,
++        headers={'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff'},
++    )
+diff --git a/core/mymio_heart/app.py b/core/mymio_heart/app.py
+index 3af804e27d2ec73203d0b0ba69a6361106c95e4b..2aeb3f23093a6f5a0087c245a9b8ec9f019c9726 100644
+--- a/core/mymio_heart/app.py
++++ b/core/mymio_heart/app.py
+@@ -63,6 +63,9 @@ from .speech_expression import router as speech_expression_router
+ from .expressive_speech import router as expressive_speech_router
+ from .reference_details import router as reference_details_router
+ from .response_compression import CatalogCompressionMiddleware
++from .extensions import Extensions, router as extensions_router
++from .akustia_extension import AkustiaExtension, router as akustia_router
++from .trivioza_extension import TriviozaExtension, accepts_overlay_origin, overlay_origin, router as trivioza_router
+ from .sandbox import router as sandbox_router
+ from .processing_presets import capture_alert, live_options, router as processing_presets_router
+ from .voice_import import VoiceImportManager, router as voice_import_router
+@@ -228,6 +231,8 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
+                     await asyncio.to_thread(observer.close)
+ 
+     async def initialize(application):
++        application.state.extensions = Extensions(application.state.store.root / 'extensions')
++        await asyncio.to_thread(application.state.extensions.load)
+         if application.state.store.data.get('seven_tv_cache'):
+             from .seven_tv import warm_reading_index
+             await asyncio.to_thread(warm_reading_index, application.state.store)
+@@ -294,8 +299,11 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
+         application.state.chatbot_tools = ChatbotTools(application.state.store)
+         application.state.chat_overlay = ChatOverlay(application, application.state.integrations.launchpad_feed)
+         application.state.chatbot_live = LiveChatbot(application)
++        application.state.trivioza = TriviozaExtension(application)
++        application.state.akustia = AkustiaExtension(application)
+         application.state.integrations.chat_handler = application.state.chatbot_live.receive_astro
+         application.state.chatbot_tools.start(application.state.chatbot_live.send)
++        await application.state.trivioza.initialize()
+         await application.state.chatbot_live.start()
+         application.state.integrations.start()
+ 
+@@ -313,7 +321,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
+                         message='A background component could not close normally.',
+                         details={'module': name, 'error_type': type(error).__name__})
+ 
+-        for name in ('launchpad_connection', 'stream_automation', 'launchpad', 'chat_overlay', 'chatbot_tools', 'chatbot_live', 'donation_webhooks', 'integrations', 'chat_triggers', 'obs', 'live_queue', 'voice_import', 'voice_packages', 'audio_review'):
++        for name in ('extensions', 'akustia', 'trivioza', 'launchpad_connection', 'stream_automation', 'launchpad', 'chat_overlay', 'chatbot_tools', 'chatbot_live', 'donation_webhooks', 'integrations', 'chat_triggers', 'obs', 'live_queue', 'voice_import', 'voice_packages', 'audio_review'):
+             component = getattr(application.state, name, None)
+             if component is not None:
+                 await release(name, component.close)
+@@ -341,13 +349,15 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
+     application = FastAPI(title="Mymio Heart", version=APP_VERSION, lifespan=lifespan)
+     # WebSocket routes do not pass through the HTTP Origin middleware.
+     application.state.allowed_origins = frozenset(origins)
++    application.state.trivioza_overlay_origin = overlay_origin()
+     application.add_middleware(CatalogCompressionMiddleware)
+     application.add_middleware(CORSMiddleware, allow_origins=sorted(origins), allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"], allow_headers=["Content-Type", "X-Mymio-Webhook-Key", "Authorization", "X-Mymio-Launchpad", "X-Mymio-Request-Id"])
+     application.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]", "testserver"])
+ 
+     @application.middleware("http")
+     async def local_browser_only(request: Request, call_next):
+-        if request.headers.get("origin") and request.headers["origin"] not in origins:
++        if (request.headers.get("origin") and request.headers["origin"] not in origins
++                and not accepts_overlay_origin(request)):
+             return JSONResponse({"detail": "This browser origin cannot access Mymio Heart."}, status_code=403)
+         observer = getattr(request.app.state, 'observability', None)
+         started = time.monotonic()
+@@ -1605,6 +1615,9 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
+     application.state.facecast_tracking = FacecastTrackingRelay()
+     application.include_router(facecast_tracking_router)
+     application.include_router(facecast_game_router)
++    application.include_router(extensions_router)
++    application.include_router(trivioza_router)
++    application.include_router(akustia_router)
+     from .applications import mount_applications
+     mount_applications(application)
+     return application
+diff --git a/core/mymio_heart/applications.py b/core/mymio_heart/applications.py
+index e048737668ef9891555508072a0adaa9a0f27275..7b7c543185074520f7cc7248b176980191c053fa 100644
+--- a/core/mymio_heart/applications.py
++++ b/core/mymio_heart/applications.py
+@@ -2,17 +2,58 @@
+ import os
+ from pathlib import Path
+ 
+-from fastapi import FastAPI, HTTPException
++from fastapi import FastAPI, HTTPException, Request
+ from fastapi.responses import FileResponse, RedirectResponse
+ from fastapi.staticfiles import StaticFiles
+ 
+ 
++class ExtensionFiles:
++    def __init__(self, identifier: str, application: FastAPI, bundled: Path | None):
++        self.identifier = identifier
++        self.application = application
++        self.bundled = bundled
++        self.selected = None
++        self.server = None
++
++    async def __call__(self, scope, receive, send):
++        if scope['type'] == 'websocket':
++            await send({'type': 'websocket.close', 'code': 1008})
++            return
++        manager = getattr(self.application.state, 'extensions', None)
++        directory = (manager.site(self.identifier) if manager else None) or self.bundled
++        if self.identifier in ('trivioza', 'akustia'):
++            runtime = getattr(self.application.state, self.identifier, None)
++            if runtime is not None and runtime.site is not None:
++                directory = runtime.site
++        if directory is None:
++            await RedirectResponse('/live/settings/#extensions', status_code=302)(scope, receive, send)
++            return
++        if directory != self.selected:
++            self.server = StaticFiles(directory=directory, html=True)
++            self.selected = directory
++        await self.server(scope, receive, send)
++
++
+ def mount_applications(application: FastAPI) -> None:
+     root = Path(__file__).resolve().parents[2]
+     exports = {
+         name: Path(os.getenv(f"MYMIO_{name.upper()}_DIR") or root / "apps" / name / "out")
+         for name in ("studio", "live")
+     }
++    application.state.bundled_extensions = {}
++
++    @application.get('/live/trivioza', include_in_schema=False)
++    async def trivioza_root(request: Request):
++        return RedirectResponse(request.url.replace(path='/live/trivioza/'), status_code=307)
++
++    application.mount('/live/trivioza', ExtensionFiles('trivioza', application, None), name='mymio-trivioza')
++
++    @application.get('/live/akustia', include_in_schema=False)
++    async def akustia_root(request: Request):
++        return RedirectResponse(request.url.replace(path='/live/akustia/'), status_code=307)
++
++    application.mount('/live/akustia', ExtensionFiles('akustia', application, None), name='mymio-akustia')
++
+     for name, directory in exports.items():
+         if directory.is_dir():
+             application.mount(f"/{name}", StaticFiles(directory=directory, html=True), name=f"mymio-{name}")
+diff --git a/core/mymio_heart/chatbot_live.py b/core/mymio_heart/chatbot_live.py
+index 866f4df849f817f7462559a74f8dbdf1cc600a69..9920c699bdf6274401fc27289da6ef9d730f1eda 100644
+--- a/core/mymio_heart/chatbot_live.py
++++ b/core/mymio_heart/chatbot_live.py
+@@ -143,8 +143,9 @@ class LiveChatbot:
+             overlay = self.app.state.chat_overlay
+             automation = self.app.state.stream_automation
+             overlay_twitch = overlay.request_chat('twitch')
++            trivioza = getattr(self.app.state, 'trivioza', None)
+             from .avatar_interactions import wants_rewards
+-            await self.provider('twitch').set_event_handler(self.direct_events, chat=twitch or overlay_twitch,
++            await self.provider('twitch').set_event_handler(self.direct_events, chat=twitch or overlay_twitch or bool(trivioza and trivioza.wants_chat),
+                                                           redemptions=(twitch and bool(settings.twitch_reward_id)) or automation.wants_rewards('twitch') or wants_rewards(self.store),
+                                                           moderation=twitch or overlay_twitch)
+             await self.provider('youtube').set_event_handler(self.direct_events, enabled=youtube or overlay.request_chat('youtube'))
+@@ -253,6 +254,10 @@ class LiveChatbot:
+             return
+         if kind == 'chat' and self._bound(event):
+             provider = event['platform']
++            if provider == 'twitch':
++                trivioza = getattr(self.app.state, 'trivioza', None)
++                if trivioza is not None:
++                    trivioza.offer_chat(event)
+             channel = self.provider(provider).status()['channel']
+             feed = self.app.state.integrations.launchpad_feed
+             feed.receive_chat({'data': {'v': 1, 'provider': provider, 'event': 'message', 'id': event['id'],
+diff --git a/core/mymio_heart/extensions.py b/core/mymio_heart/extensions.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..478edccd1974a68790cde479b151643368effa4d
+--- /dev/null
++++ b/core/mymio_heart/extensions.py
+@@ -0,0 +1,357 @@
++"""Download and activate versioned Mymio extensions."""
++
++import asyncio
++from dataclasses import dataclass
++import hashlib
++import json
++import logging
++import os
++from pathlib import Path
++import re
++import stat
++import tempfile
++import threading
++import time
++from urllib.error import HTTPError, URLError
++from urllib.parse import urlsplit
++from urllib.request import HTTPRedirectHandler, Request, build_opener
++from zipfile import BadZipFile, ZipFile
++
++from fastapi import APIRouter, HTTPException, Request as AppRequest
++from fastapi.responses import JSONResponse
++
++from .launchpad_network import desktop
++
++
++HOST_API = 1
++MAX_ARCHIVE = 128 * 1024 ** 2
++MAX_EXPANDED = 384 * 1024 ** 2
++MAX_FILES = 16000
++MAX_METADATA = 1024 ** 2
++MAX_TIME = 300
++VERSION = re.compile(r'(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2}')
++SHA256 = re.compile(r'[a-f0-9]{64}')
++WINDOWS_DEVICE = re.compile(r'(?i:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])')
++SAFE_MEMBER = re.compile(r'[a-zA-Z0-9._@+%~-]+')
++MANIFEST = 'mymio-extension.json'
++GITHUB = 'https://github.com/getmymio'
++ASSET_HOSTS = frozenset({'github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com'})
++logger = logging.getLogger(__name__)
++router = APIRouter(prefix='/api/extensions', tags=['Extensions'])
++
++
++@dataclass(frozen=True)
++class Extension:
++    id: str
++    name: str
++    description: str
++    path: str
++    required_files: tuple[str, ...] = ('index.html',)
++    private_files: tuple[str, ...] = ()
++    website_url: str | None = None
++
++    def complete(self, package: Path) -> bool:
++        return all(
++            (package / entry).is_file() and (package / entry).stat().st_size > 0
++            for entry in (*(f'site/{filename}' for filename in self.required_files), *self.private_files)
++        )
++
++    @property
++    def repository(self) -> str:
++        return f'{GITHUB}/mymio-{self.id}'
++
++    @property
++    def website(self) -> str:
++        return self.website_url or f'https://getmymio.github.io/addons/#{self.id}'
++
++
++CATALOG = {item.id: item for item in (
++    Extension('trivioza', 'Trivioza', 'Run live Twitch chat quizzes with an animated OBS game show.',
++              '/live/trivioza/', ('index.html', 'overlay/index.html'),
++              ('backend/trivioza_runtime.py', 'backend/market.py', 'data/seed.json.gz',
++               'data/tv-references.json', 'data/README.md'),
++              f'{GITHUB}/mymio-trivioza#readme'),
++    Extension('akustia', 'Akustia', 'Create music and singing, or replace the vocal in an existing track.',
++              '/live/akustia/', ('index.html',),
++              ('backend/akustia_runtime.py', 'backend/adapters.py'),
++              f'{GITHUB}/mymio-akustia#readme'),
++)}
++
++
++class ExtensionError(Exception):
++    """An installation problem that can be explained to the user."""
++
++
++def _asset_host(url: str) -> bool:
++    parsed = urlsplit(url)
++    return parsed.scheme == 'https' and parsed.netloc in ASSET_HOSTS
++
++
++class GitHubRedirects(HTTPRedirectHandler):
++    def redirect_request(self, req, fp, code, msg, headers, newurl):
++        if not _asset_host(newurl):
++            raise ExtensionError('GitHub redirected the download to an unexpected address.')
++        return super().redirect_request(req, fp, code, msg, headers, newurl)
++
++
++@dataclass(frozen=True)
++class Release:
++    version: str
++    asset_url: str
++    digest: str
++    size: int
++
++
++def _release(extension: Extension) -> Release:
++    repo = f'https://api.github.com/repos/getmymio/mymio-{extension.id}'
++    request = Request(f'{repo}/releases/latest', headers={
++        'Accept': 'application/vnd.github+json', 'User-Agent': 'Mymio-Extensions',
++    })
++    try:
++        with build_opener(GitHubRedirects()).open(request, timeout=10) as response:
++            raw = response.read(MAX_METADATA + 1)
++    except HTTPError as error:
++        if error.code == 404:
++            raise ExtensionError('A public release for this extension is not available yet.') from None
++        if error.code in (403, 429):
++            if extension.id not in ('trivioza', 'akustia'):
++                raise ExtensionError('GitHub is temporarily limiting requests. Try again later.') from None
++            alternate = Request(f'{extension.repository}/releases/latest/download/{extension.id}-release.json', headers={
++                'Accept': 'application/json', 'User-Agent': 'Mymio-Extensions',
++            })
++            try:
++                with build_opener(GitHubRedirects()).open(alternate, timeout=10) as response:
++                    raw = response.read(MAX_METADATA + 1)
++            except URLError:
++                raise ExtensionError('GitHub is temporarily limiting requests. Try again later.') from None
++        else:
++            raise
++    try:
++        metadata = json.loads(raw) if len(raw) <= MAX_METADATA else None
++    except ValueError as error:
++        raise ExtensionError('GitHub returned unreadable release information.') from error
++    if not isinstance(metadata, dict) or metadata.get('draft') or metadata.get('prerelease'):
++        raise ExtensionError('GitHub did not return a stable public release.')
++    tag = metadata.get('tag_name')
++    if not isinstance(tag, str) or not tag.startswith('v') or not VERSION.fullmatch(tag[1:]):
++        raise ExtensionError('The extension release uses an unsupported version format.')
++    name = f'{extension.id}.zip'
++    assets = metadata.get('assets')
++    asset = next((value for value in assets if isinstance(value, dict) and value.get('name') == name), None) if isinstance(assets, list) else None
++    if not asset:
++        raise ExtensionError('The release is missing its Mymio installation package.')
++    expected_url = f'{extension.repository}/releases/download/{tag}/{name}'
++    digest = asset.get('digest')
++    size = asset.get('size')
++    if (asset.get('browser_download_url') != expected_url or
++            not isinstance(digest, str) or not digest.startswith('sha256:') or not SHA256.fullmatch(digest[7:]) or
++            type(size) is not int or not 0 < size <= MAX_ARCHIVE):
++        raise ExtensionError('GitHub could not verify the extension package.')
++    return Release(tag[1:], expected_url, digest[7:], size)
++
++
++def _check_stop(stop: threading.Event, deadline: float) -> None:
++    if stop.is_set():
++        raise ExtensionError('Installation stopped because Mymio is closing.')
++    if time.monotonic() > deadline:
++        raise ExtensionError('The download took too long. Try again when your connection is stable.')
++
++
++def _download(release: Release, target: Path, stop: threading.Event, deadline: float) -> None:
++    digest = hashlib.sha256()
++    total = 0
++    request = Request(release.asset_url, headers={'User-Agent': 'Mymio-Extensions'})
++    with build_opener(GitHubRedirects()).open(request, timeout=10) as response, target.open('xb') as output:
++        while True:
++            _check_stop(stop, deadline)
++            chunk = response.read(256 * 1024)
++            if not chunk:
++                break
++            total += len(chunk)
++            if total > release.size:
++                raise ExtensionError('The download was larger than GitHub reported.')
++            digest.update(chunk)
++            output.write(chunk)
++    if total != release.size or digest.hexdigest() != release.digest:
++        raise ExtensionError('The download did not match GitHub’s checksum. Try again.')
++
++
++def _unpack(archive: Path, destination: Path, extension: Extension, release: Release,
++            stop: threading.Event, deadline: float) -> None:
++    private_files = frozenset(extension.private_files)
++    private_dirs = {str(Path(name).parent).replace(os.sep, '/') for name in private_files}
++    with ZipFile(archive) as package:
++        items = package.infolist()
++        if len(items) > MAX_FILES or sum(item.file_size for item in items) > MAX_EXPANDED:
++            raise ExtensionError('The extension package exceeds Mymio’s size limits.')
++        names = {}
++        for item in items:
++            _check_stop(stop, deadline)
++            parts = item.orig_filename.rstrip('/').split('/')
++            valid_components = all(
++                SAFE_MEMBER.fullmatch(part) and part not in ('.', '..') and not part.endswith('.') and
++                not WINDOWS_DEVICE.fullmatch(part.split('.', 1)[0])
++                for part in parts
++            )
++            mode = stat.S_IFMT(item.external_attr >> 16)
++            path = '/'.join(parts)
++            allowed = parts == [MANIFEST] or parts[0] == 'site' or path in private_files or (
++                item.is_dir() and path in private_dirs
++            )
++            if (not valid_components or mode not in (0, stat.S_IFREG, stat.S_IFDIR) or
++                    not allowed or
++                    item.flag_bits & 1 or len(item.orig_filename) > 220):
++                raise ExtensionError('The extension contains an unsupported or unsafe archive entry.')
++            name = '/'.join(parts).casefold()
++            if name in names:
++                raise ExtensionError('The extension contains conflicting filenames.')
++            names[name] = item
++        manifest_item = names.get(MANIFEST)
++        if not manifest_item or manifest_item.file_size > 4096:
++            raise ExtensionError('The extension package does not contain a valid manifest.')
++        try:
++            manifest = json.loads(package.read(manifest_item))
++        except (ValueError, UnicodeError) as error:
++            raise ExtensionError('Mymio could not read the extension manifest.') from error
++        if manifest != {'schema': 1, 'id': extension.id, 'version': release.version, 'host_api': HOST_API}:
++            raise ExtensionError('This package is for a different extension or Mymio version.')
++        for item in items:
++            _check_stop(stop, deadline)
++            if item.filename == MANIFEST:
++                continue
++            target = destination.joinpath(*item.filename.rstrip('/').split('/'))
++            if item.is_dir():
++                target.mkdir(parents=True, exist_ok=True)
++                continue
++            target.parent.mkdir(parents=True, exist_ok=True)
++            with package.open(item) as source, target.open('xb') as output:
++                while chunk := source.read(256 * 1024):
++                    _check_stop(stop, deadline)
++                    output.write(chunk)
++    if not extension.complete(destination):
++        raise ExtensionError('The extension is missing files it needs to open.')
++
++
++class Extensions:
++    def __init__(self, directory: Path):
++        self.directory = directory
++        self.active: dict[str, tuple[str, Path]] = {}
++        self.errors: dict[str, str] = {}
++        self.tasks: dict[str, asyncio.Task] = {}
++        self.stop = threading.Event()
++
++    def load(self) -> None:
++        for extension in CATALOG.values():
++            folder = self.directory / extension.id
++            try:
++                record = json.loads((folder / 'active.json').read_text(encoding='utf-8'))
++                version, digest = record['version'], record['digest']
++                if not VERSION.fullmatch(version) or not SHA256.fullmatch(digest):
++                    continue
++                site = folder / f'{version}-{digest}' / 'site'
++                if site.resolve().is_relative_to(folder.resolve()) and extension.complete(site.parent):
++                    self.active[extension.id] = version, site
++            except (OSError, KeyError, TypeError, ValueError):
++                continue
++
++    def site(self, identifier: str) -> Path | None:
++        installed = self.active.get(identifier)
++        return installed[1] if installed else None
++
++    def _install(self, extension: Extension) -> tuple[str, Path]:
++        release = _release(extension)
++        deadline = time.monotonic() + MAX_TIME
++        _check_stop(self.stop, deadline)
++        folder = self.directory / extension.id
++        folder.mkdir(parents=True, exist_ok=True)
++        published = folder / f'{release.version}-{release.digest}'
++        with tempfile.TemporaryDirectory(prefix='install-', dir=folder) as temp:
++            working = Path(temp)
++            if not extension.complete(published):
++                archive = working / 'download.zip'
++                _download(release, archive, self.stop, deadline)
++                staging = working / 'package'
++                _unpack(archive, staging, extension, release, self.stop, deadline)
++                if published.exists():
++                    raise ExtensionError('The extension folder already exists with missing files.')
++                staging.replace(published)
++            _check_stop(self.stop, deadline)
++            record = working / 'active.json'
++            record.write_text(json.dumps({'version': release.version, 'digest': release.digest}), encoding='utf-8')
++            record.replace(folder / 'active.json')
++        return release.version, published / 'site'
++
++    def start(self, extension: Extension) -> None:
++        identifier = extension.id
++        if identifier in self.tasks:
++            return
++        self.errors.pop(identifier, None)
++
++        async def install():
++            try:
++                self.active[identifier] = await asyncio.to_thread(self._install, extension)
++            except ExtensionError as error:
++                self.errors[identifier] = str(error)
++            except (URLError, TimeoutError):
++                self.errors[identifier] = 'Mymio could not download the extension from GitHub. Try again.'
++            except (BadZipFile, NotImplementedError, RuntimeError, OSError):
++                logger.warning('Extension installation failed for %s.', identifier, exc_info=True)
++                self.errors[identifier] = 'Mymio could not unpack or save the extension. Check free space and try again.'
++            finally:
++                self.tasks.pop(identifier, None)
++
++        self.tasks[identifier] = asyncio.create_task(install(), name=f'install-extension:{identifier}')
++
++    async def close(self) -> None:
++        self.stop.set()
++        if self.tasks:
++            await asyncio.gather(*self.tasks.values(), return_exceptions=True)
++
++
++def _manager(request: AppRequest, *, changing=False) -> Extensions:
++    origins = request.headers.getlist('origin')
++    if (not desktop(request) or (changing and request.headers.get('x-mymio-launchpad') != '1') or
++            origins and (len(origins) != 1 or origins[0] not in request.app.state.allowed_origins)):
++        # The launcher is a native loopback client. Browser requests are limited
++        # to Heart's configured origins and require the mutation header.
++        raise HTTPException(403, 'Open the Extensions manager on this computer.')
++    return request.app.state.extensions
++
++
++@router.get('')
++async def catalog(request: AppRequest):
++    manager = _manager(request)
++    entries = []
++    for extension in CATALOG.values():
++        identifier = extension.id
++        active = manager.active.get(identifier)
++        bundled = identifier in request.app.state.bundled_extensions
++        message = manager.errors.get(identifier)
++        if identifier in manager.tasks:
++            status, message = 'installing', 'Downloading and verifying the extension from GitHub.'
++        elif message:
++            status = 'error'
++        elif active:
++            status = 'installed'
++        elif bundled:
++            status = 'bundled'
++        else:
++            status = 'available'
++        runtime = getattr(request.app.state, identifier, None) if identifier in ('trivioza', 'akustia') else None
++        entries.append({
++            'id': identifier, 'name': extension.name, 'description': extension.description,
++            'repository': extension.repository, 'website': extension.website, 'status': status,
++            'version': active[0] if active else None, 'message': message,
++            'open_path': extension.path, 'open_available': bool(active or bundled),
++            'restart_required': bool(runtime and runtime.restart_required),
++        })
++    return JSONResponse({'extensions': entries}, headers={'Cache-Control': 'no-store'})
++
++
++@router.post('/{identifier}/install', status_code=202)
++async def install_extension(identifier: str, request: AppRequest):
++    manager = _manager(request, changing=True)
++    if identifier not in CATALOG:
++        raise HTTPException(404, 'Choose an extension from the Mymio catalog.')
++    manager.start(CATALOG[identifier])
++    return {'id': identifier, 'status': 'installing'}
+diff --git a/core/mymio_heart/trivioza_extension.py b/core/mymio_heart/trivioza_extension.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..f6f33f481ce77ee7da794fd039bc092ba13f7a5a
+--- /dev/null
++++ b/core/mymio_heart/trivioza_extension.py
+@@ -0,0 +1,359 @@
++"""Host integration for the official Trivioza package."""
++
++import asyncio
++from contextlib import suppress
++import importlib.util
++import json
++import logging
++import os
++import re
++import sqlite3
++import sys
++import time
++from typing import Any
++from urllib.parse import urlsplit
++from uuid import uuid4
++
++from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
++from fastapi.responses import FileResponse, JSONResponse
++from pydantic import BaseModel, ConfigDict, Field
++
++from .launchpad_network import desktop
++
++
++router = APIRouter(tags=['Trivioza'])
++logger = logging.getLogger(__name__)
++OVERLAY_ASSETS = frozenset({'stage.css', 'stage.js', 'products.js', 'overlay.js', 'client.js', 'sound.js', 'flags.svg'})
++OVERLAY_PATHS = frozenset({'/trivioza', '/trivioza/', '/trivioza/state'}) | {
++    f'/trivioza/{asset}' for asset in OVERLAY_ASSETS
++}
++
++
++def overlay_origin():
++    value = os.getenv('MYMIO_TRIVIOZA_OVERLAY_ORIGIN', '').strip()
++    if not value:
++        return None
++    try:
++        url = urlsplit(value)
++        port = url.port
++        if (url.scheme == 'https' and url.hostname and
++                re.fullmatch(r'[a-z0-9]+(?:[.-][a-z0-9]+)*', url.hostname) and
++                url.username is None and url.password is None and
++                url.path in ('', '/') and not url.query and not url.fragment and port != 0):
++            return f'https://{url.hostname}' + (f':{port}' if port and port != 443 else '')
++    except ValueError:
++        pass
++    logger.warning('MYMIO_TRIVIOZA_OVERLAY_ORIGIN must be a bare HTTPS origin.')
++    return None
++
++
++def accepts_overlay_origin(connection):
++    """The optional public origin can see the broadcast only."""
++    origin = getattr(connection.app.state, 'trivioza_overlay_origin', None)
++    if not origin or connection.headers.getlist('origin') != [origin]:
++        return False
++    path = connection.scope['path']
++    if connection.scope['type'] == 'websocket':
++        return path == '/trivioza/ws'
++    return path in OVERLAY_PATHS and connection.scope.get('method') in ('GET', 'HEAD')
++
++
++class TriviozaExtension:
++    def __init__(self, application):
++        self.app = application
++        self.site = None
++        self.game = None
++        self.module = None
++        self.references = {}
++        self.worker = None
++        self.lock = asyncio.Lock()
++        self.market_lock = asyncio.Lock()
++        self.inbox = asyncio.Queue(maxsize=256)
++        self.listeners = set()
++        self.last_revision = -1
++        self.phase = 'idle'
++
++    @property
++    def installed_site(self):
++        return self.app.state.extensions.site('trivioza')
++
++    @property
++    def restart_required(self):
++        return self.site is not None and self.site != self.installed_site
++
++    @property
++    def wants_chat(self):
++        return self.game is not None
++
++    def offer_chat(self, event):
++        if (self.game is None or self.phase != 'open' or not event.get('user_id') or not event.get('text') or
++                event.get('is_own') or event.get('is_bot')):
++            return
++        user = str(event['user_id'])[:80]
++        display = str(event.get('user') or event.get('login') or 'Viewer')[:80]
++        text = str(event['text'])[:500]
++        with suppress(asyncio.QueueFull):
++            self.inbox.put_nowait((user, display, text, int(time.time() * 1000)))
++
++    def _load(self, site):
++        # Only the official, checksum-verified Trivioza package has a registered
++        # Python entry point. Its backend and seed are outside the static mount.
++        package = site.parent.resolve()
++        source = (package / 'backend/trivioza_runtime.py').resolve(strict=True)
++        seed = (package / 'data/seed.json.gz').resolve(strict=True)
++        reference_file = (package / 'data/tv-references.json').resolve(strict=True)
++        if not all(path.is_relative_to(package) for path in (source, seed, reference_file)):
++            raise ValueError('Trivioza package paths leave the installed extension.')
++        references = json.loads(reference_file.read_text(encoding='utf-8'))
++        name = f'_mymio_trivioza_{uuid4().hex}'
++        spec = importlib.util.spec_from_file_location(name, source)
++        module = importlib.util.module_from_spec(spec)
++        sys.modules[name] = module
++        try:
++            spec.loader.exec_module(module)
++            database = self.app.state.store.root / 'trivioza' / 'trivioza.db'
++            database.parent.mkdir(parents=True, exist_ok=True)
++            game = module.Game(database, seed)
++        except BaseException:
++            sys.modules.pop(name, None)
++            raise
++        return name, game, references
++
++    def _refresh_market(self):
++        package = self.site.parent.resolve()
++        source = (package / 'backend/market.py').resolve(strict=True)
++        if not source.is_relative_to(package):
++            raise ValueError('Trivioza package paths leave the installed extension.')
++        spec = importlib.util.spec_from_file_location(f'{self.module}_market', source)
++        market = importlib.util.module_from_spec(spec)
++        spec.loader.exec_module(market)
++        database = self.app.state.store.root / 'trivioza' / 'trivioza.db'
++        return market.refresh(self.game, database)
++
++    async def refresh_market(self):
++        if self.market_lock.locked():
++            raise HTTPException(409, 'A price catalog refresh is already running.')
++        async with self.market_lock:
++            try:
++                return await asyncio.to_thread(self._refresh_market)
++            except (OSError, ValueError, RuntimeError, sqlite3.Error):
++                logger.warning('Trivioza price refresh failed.', exc_info=True)
++                raise HTTPException(503, 'The price catalog could not refresh. The offline catalog is still ready.') from None
++
++    async def ensure_game(self, *, subscribe=True):
++        if self.game is None:
++            async with self.lock:
++                if self.game is None:
++                    site = self.installed_site
++                    if site is None:
++                        raise HTTPException(404, 'Install Trivioza from Mymio Live → Settings → Extensions.')
++                    try:
++                        self.module, self.game, self.references = await asyncio.to_thread(self._load, site)
++                    except Exception:
++                        logger.exception('Trivioza could not start.')
++                        raise HTTPException(503, 'Trivioza could not open. Try reinstalling it in Extensions.') from None
++                    self.site = site
++                    self.worker = asyncio.create_task(self._run(), name='mymio-trivioza')
++                    if subscribe:
++                        await self.app.state.chatbot_live.refresh_listeners()
++        return self.game
++
++    async def initialize(self):
++        if self.installed_site is not None:
++            try:
++                # The shared Twitch listener is started immediately afterward.
++                await self.ensure_game(subscribe=False)
++            except HTTPException:
++                pass  # The other Mymio applications can still launch.
++
++    def _batch_tick(self, batch):
++        changed = False
++        for entry in batch:
++            changed = self.game.accept_chat(*entry) or changed
++        changed = self.game.tick() or changed
++        return self.game.snapshot() if changed else None
++
++    async def _run(self):
++        while True:
++            batch = []
++            try:
++                batch.append(await asyncio.wait_for(self.inbox.get(), timeout=.15))
++                while len(batch) < 64:
++                    batch.append(self.inbox.get_nowait())
++            except (TimeoutError, asyncio.QueueEmpty):
++                pass
++            if not batch and self.phase == 'idle':
++                continue
++            try:
++                snapshot = await asyncio.to_thread(self._batch_tick, batch)
++            except Exception:
++                logger.exception('Trivioza could not advance the current round.')
++                await asyncio.sleep(1)
++                continue
++            if snapshot is not None:
++                self.publish(snapshot)
++
++    def publish(self, snapshot):
++        revision = snapshot.get('revision', self.last_revision)
++        if revision < self.last_revision:
++            return
++        self.last_revision = revision
++        self.phase = snapshot['phase']
++        for listener in tuple(self.listeners):
++            if listener.full():
++                listener.get_nowait()
++            listener.put_nowait(snapshot)
++
++    async def close(self):
++        if self.worker is not None:
++            self.worker.cancel()
++            await asyncio.gather(self.worker, return_exceptions=True)
++        if self.game is not None:
++            await asyncio.to_thread(self.game.close)
++            sys.modules.pop(self.module, None)
++
++
++def _trivioza(request, *, changing=False):
++    origins = request.headers.getlist('origin')
++    if (origins and (len(origins) != 1 or (
++            origins[0] not in request.app.state.allowed_origins and not accepts_overlay_origin(request)
++            )) or
++            changing and (not desktop(request) or request.headers.get('x-mymio-launchpad') != '1')):
++        raise HTTPException(403, 'Open the Trivioza controls in Mymio Live on this computer.')
++    return request.app.state.trivioza
++
++
++class Command(BaseModel):
++    model_config = ConfigDict(extra='forbid')
++    action: str = Field(max_length=32)
++    payload: dict[str, Any] | None = None
++
++
++class Simulation(BaseModel):
++    model_config = ConfigDict(extra='forbid')
++    user: str = Field(min_length=1, max_length=80)
++    text: str = Field(min_length=1, max_length=500)
++
++
++@router.get('/api/trivioza/catalog')
++async def catalog(request: Request):
++    extension = _trivioza(request)
++    game = await extension.ensure_game()
++    info = await asyncio.to_thread(game.catalog)
++    status = request.app.state.chatbot_live.provider('twitch').status()
++    channel = status.get('channel') or {}
++    return {
++        **info, 'tv_references': extension.references, 'references': extension.references,
++        'obs_origin': request.app.state.trivioza_overlay_origin,
++        'twitch': {
++            'connected': bool((status.get('capabilities') or {}).get('chat_read') and channel),
++            'channel': channel.get('login') or channel.get('display_name'),
++        },
++    }
++
++
++@router.get('/api/trivioza/state')
++@router.get('/trivioza/state', include_in_schema=False)
++async def state(request: Request):
++    game = await _trivioza(request).ensure_game()
++    return JSONResponse(await asyncio.to_thread(game.snapshot), headers={'Cache-Control': 'no-store'})
++
++
++@router.post('/api/trivioza/control')
++async def control(command: Command, request: Request):
++    extension = _trivioza(request, changing=True)
++    game = await extension.ensure_game()
++    try:
++        snapshot = await asyncio.to_thread(game.command, command.action, command.payload)
++    except ValueError as error:
++        raise HTTPException(422, str(error)) from None
++    except RuntimeError as error:
++        raise HTTPException(409, str(error)) from None
++    extension.publish(snapshot)
++    return snapshot
++
++
++@router.post('/api/trivioza/simulate')
++async def simulate(simulation: Simulation, request: Request):
++    extension = _trivioza(request, changing=True)
++    game = await extension.ensure_game()
++    user = simulation.user.strip()
++    if not user:
++        raise HTTPException(422, 'Enter a test viewer name.')
++    accepted = await asyncio.to_thread(game.accept_chat, f'test:{user.casefold()}', user, simulation.text)
++    snapshot = await asyncio.to_thread(game.snapshot)
++    if accepted:
++        extension.publish(snapshot)
++    return {'accepted': accepted, 'state': snapshot}
++
++
++@router.post('/api/trivioza/prices/refresh')
++async def refresh_prices(request: Request):
++    extension = _trivioza(request, changing=True)
++    await extension.ensure_game()
++    return await extension.refresh_market()
++
++
++@router.websocket('/ws/trivioza')
++@router.websocket('/trivioza/ws')
++async def stream(websocket: WebSocket):
++    try:
++        extension = _trivioza(websocket)
++        game = await extension.ensure_game()
++    except HTTPException:
++        await websocket.close(code=1008)
++        return
++    listener = asyncio.Queue(maxsize=1)
++    extension.listeners.add(listener)
++    tasks = []
++
++    async def send():
++        current = await asyncio.to_thread(game.snapshot)
++        await websocket.send_json(current)
++        while True:
++            candidate = await listener.get()
++            if candidate.get('revision', 0) >= current.get('revision', 0):
++                await websocket.send_json(candidate)
++                current = candidate
++
++    async def watch():
++        while (await websocket.receive())['type'] != 'websocket.disconnect':
++            pass
++
++    try:
++        await websocket.accept()
++        tasks = [asyncio.create_task(send()), asyncio.create_task(watch())]
++        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
++        for task in done:
++            task.result()
++    except (WebSocketDisconnect, OSError, RuntimeError):
++        pass
++    finally:
++        extension.listeners.discard(listener)
++        for task in tasks:
++            task.cancel()
++        await asyncio.gather(*tasks, return_exceptions=True)
++
++
++def _overlay_file(request, filename):
++    extension = _trivioza(request)
++    site = extension.site or extension.installed_site
++    if site is None:
++        raise HTTPException(404, 'Install Trivioza from Mymio Live → Settings → Extensions.')
++    path = site / filename
++    if not path.is_file():
++        raise HTTPException(404, 'This Trivioza broadcast file is unavailable.')
++    return FileResponse(path, headers={'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'})
++
++
++@router.api_route('/trivioza', methods=['GET', 'HEAD'], include_in_schema=False)
++@router.api_route('/trivioza/', methods=['GET', 'HEAD'], include_in_schema=False)
++async def overlay(request: Request):
++    return _overlay_file(request, 'overlay/index.html')
++
++
++@router.api_route('/trivioza/{asset}', methods=['GET', 'HEAD'], include_in_schema=False)
++async def overlay_asset(asset: str, request: Request):
++    if asset not in OVERLAY_ASSETS:
++        raise HTTPException(404, 'This Trivioza broadcast file is unavailable.')
++    return _overlay_file(request, asset)
+diff --git a/core/tests/test_akustia_extension.py b/core/tests/test_akustia_extension.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..86e4f69fb2a98227ec3d3e1ab3f228c4687cae6f
+--- /dev/null
++++ b/core/tests/test_akustia_extension.py
+@@ -0,0 +1,106 @@
++"""Exercise the host's private My Voices and job boundary with a fixture runtime."""
++
++from fastapi.testclient import TestClient
++
++from mymio_heart.app import create_app
++
++
++ORIGIN = 'http://127.0.0.1:8765'
++AUTH = {'Origin': ORIGIN, 'X-Mymio-Launchpad': '1'}
++STUB = """
++from .adapters import label
++
++class Runtime:
++    def __init__(self, home, ffmpeg):
++        self.home = home
++        home.mkdir(parents=True, exist_ok=True)
++        self.rows = []
++
++    def catalog(self):
++        return {'engines': {'music': {'ready': True, 'label': label}}}
++
++    def jobs(self):
++        return self.rows
++
++    def import_upload(self, source, name):
++        assert source.read_bytes() == b'input recording'
++        assert name == 'song.wav'
++        return {'id':'source', 'name':name, 'duration':10}
++
++    async def submit(self, request, reference):
++        if request.get('voice') == 'profile':
++            assert reference.read_bytes() == b'approved take'
++        (self.home / 'mix.wav').write_bytes(b'completed asset')
++        row = {'id':'job1', 'kind':request['kind'], 'status':'completed',
++               'artifacts':[{'name':'mix.wav', 'url':'/api/akustia/jobs/job1/assets/mix.wav'}]}
++        self.rows.append(row)
++        return row
++
++    async def setup(self, engine, device):
++        return {'id':'setup1', 'kind':'setup', 'engine':engine, 'device':device, 'status':'queued'}
++
++    async def cancel(self, identifier):
++        return {'id':identifier, 'status':'cancelled'}
++
++    def asset(self, identifier, name):
++        if identifier != 'job1' or name != 'mix.wav':
++            raise FileNotFoundError(name)
++        return self.home / name
++
++    async def close(self):
++        pass
++"""
++
++
++def test_installed_akustia_uses_only_the_selected_private_recording(tmp_path):
++    app = create_app(tmp_path)
++    with TestClient(app, base_url=ORIGIN, client=('127.0.0.1', 53400)) as client:
++        assert client.get('/api/akustia/catalog').status_code == 404
++        package = tmp_path / 'extensions/akustia/package'
++        (package / 'site').mkdir(parents=True)
++        (package / 'backend').mkdir()
++        (package / 'site/index.html').write_text('Akustia fixture', encoding='utf-8')
++        (package / 'backend/akustia_runtime.py').write_text(STUB, encoding='utf-8')
++        (package / 'backend/adapters.py').write_text('label = "fixture engine"', encoding='utf-8')
++        app.state.extensions.active['akustia'] = ('0.1.0', package / 'site')
++
++        store = app.state.store
++        good = store.file('references', 'take', 'wav')
++        pending = store.file('references', 'later', 'wav')
++        elsewhere = tmp_path / 'outside.wav'
++        good.write_bytes(b'approved take')
++        pending.write_bytes(b'unconfirmed voice')
++        elsewhere.write_bytes(b'outside library')
++        store.data['references'] = [
++            {'id': 'take', 'path': str(good), 'duration': 6, 'language_id': 'pl'},
++            {'id': 'later', 'path': str(pending), 'duration': 12},
++            {'id': 'elsewhere', 'path': str(elsewhere), 'duration': 10},
++        ]
++        store.data['profiles'] = [{
++            'id': 'voice', 'name': 'My recording', 'reference_id': 'take', 'pending_speaker_references': ['later'],
++            'samples': [{'reference_id': 'take', 'label': 'Dry take'}, {'reference_id': 'later'}, {'reference_id': 'elsewhere'}],
++        }]
++
++        assert client.get('/live/akustia/').text == 'Akustia fixture'
++        catalog = client.get('/api/akustia/catalog').json()
++        assert catalog['engines']['music']['label'] == 'fixture engine'
++        assert catalog['profiles'] == [{
++            'id': 'voice', 'name': 'My recording',
++            'samples': [{'id': 'take', 'label': 'Dry take', 'duration': 6, 'language': 'pl'}],
++        }]
++        uploaded = client.post('/api/akustia/uploads', files={'audio': ('song.wav', b'input recording')}, headers=AUTH)
++        assert uploaded.status_code == 201 and uploaded.json()['id'] == 'source'
++        request = {'kind': 'vocals', 'voice': 'profile', 'profile_id': 'voice', 'source_id': 'source',
++                   'rights_confirmed': True, 'reference_id': 'take'}
++        assert client.post('/api/akustia/jobs', json=request).status_code == 403
++        assert client.post('/api/akustia/jobs', json={**request, 'reference_id': 'elsewhere'}, headers=AUTH).status_code == 422
++        job = client.post('/api/akustia/jobs', json=request, headers=AUTH)
++        assert job.status_code == 202
++        assert client.get('/api/akustia/jobs').json()['jobs'][0]['id'] == job.json()['id']
++        assert client.get('/api/akustia/jobs/job1/assets/mix.wav').content == b'completed asset'
++        assert 'attachment' in client.get('/api/akustia/jobs/job1/assets/mix.wav?download=true').headers['content-disposition']
++        assert client.get('/api/akustia/jobs/job1/assets/other.wav').status_code == 404
++        assert client.get('/live/akustia/backend/adapters.py').status_code == 404
++        assert client.post('/api/akustia/engines/ace-step/setup', json={'device': 'cpu'}, headers=AUTH).status_code == 202
++        assert client.post('/api/akustia/jobs/job1/cancel', headers=AUTH).json()['status'] == 'cancelled'
++        assert 'akustia' not in store.data
+diff --git a/core/tests/test_trivioza_extension.py b/core/tests/test_trivioza_extension.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae8791212bd17fe87999248fa5fb8dd0ed41d1b7
+--- /dev/null
++++ b/core/tests/test_trivioza_extension.py
+@@ -0,0 +1,145 @@
++import json
++from io import BytesIO
++import time
++from urllib.error import HTTPError
++
++from fastapi.testclient import TestClient
++from starlette.websockets import WebSocketDisconnect
++import pytest
++
++from mymio_heart.app import create_app
++from mymio_heart import extensions
++
++
++ORIGIN = 'http://127.0.0.1:8765'
++AUTH = {'Origin': ORIGIN, 'X-Mymio-Launchpad': '1'}
++STUB = '''
++class Game:
++    def __init__(self, database, seed):
++        import sqlite3
++        with sqlite3.connect(database) as connection:
++            connection.execute("create table if not exists trivioza_test (id integer)")
++        self.phase = 'idle'
++        self.accepted = []
++
++    def catalog(self):
++        return {'languages': ['en', 'pl', 'de', 'fr', 'it', 'sv', 'es']}
++
++    def snapshot(self):
++        return {'phase': self.phase, 'accepted': len(self.accepted)}
++
++    def command(self, action, payload):
++        self.phase = action
++        return self.snapshot()
++
++    def accept_chat(self, user, display, text, received_ms=None):
++        if self.phase == 'open' and text == 'valid':
++            self.accepted.append(user)
++            return True
++        return False
++
++    def tick(self):
++        return False
++
++    def close(self):
++        pass
++'''
++
++
++def test_trivioza_mounts_private_backend_and_read_only_twitch_feed(tmp_path):
++    app = create_app(tmp_path)
++    with TestClient(app, base_url=ORIGIN, client=('127.0.0.1', 53243)) as client:
++        assert client.get('/trivioza').status_code == 404
++        assert client.get('/api/trivioza/state').status_code == 404
++        package = tmp_path / 'extensions' / 'trivioza' / 'release'
++        for directory in ('site/overlay', 'backend', 'data'):
++            (package / directory).mkdir(parents=True)
++        (package / 'site/index.html').write_text('Trivioza controls', encoding='utf-8')
++        (package / 'site/overlay/index.html').write_text('Trivioza overlay', encoding='utf-8')
++        (package / 'backend/trivioza_runtime.py').write_text(STUB, encoding='utf-8')
++        (package / 'data/seed.json.gz').write_bytes(b'fixture')
++        (package / 'data/tv-references.json').write_text(json.dumps({'pl': {}}), encoding='utf-8')
++        app.state.extensions.active['trivioza'] = ('0.1.0', package / 'site')
++        assert client.get('/live/trivioza/').text == 'Trivioza controls'
++        assert client.get('/trivioza').text == 'Trivioza overlay'
++        assert client.get('/live/trivioza/backend/trivioza_runtime.py').status_code == 404
++        assert client.get('/live/trivioza/data/seed.json.gz').status_code == 404
++        catalog = client.get('/api/trivioza/catalog').json()
++        assert len(catalog['languages']) == 7
++        assert (tmp_path / 'trivioza/trivioza.db').is_file()
++        assert 'trivioza' not in app.state.store.data
++        assert client.post('/api/trivioza/control', json={'action': 'open'}).status_code == 403
++        with pytest.raises(WebSocketDisconnect):
++            with client.websocket_connect('/ws/trivioza', headers={'Origin': 'https://example.com'}):
++                pass
++        with client.websocket_connect('/ws/trivioza', headers={'Origin': ORIGIN}) as stream:
++            assert stream.receive_json()['phase'] == 'idle'
++            opened = client.post('/api/trivioza/control', json={'action': 'open'}, headers=AUTH)
++            assert opened.status_code == 200 and stream.receive_json()['phase'] == 'open'
++            bot = app.state.chatbot_live
++            provider = bot.provider('twitch')
++            disconnected = provider.status()
++            provider.status = lambda: {**disconnected, 'channel': {'id': 'c', 'login': 'channel'}}
++            event = {'kind': 'chat', 'platform': 'twitch', 'id': 'evt-1', 'channel_id': 'c',
++                     'user_id': 'viewer-1', 'user': 'Viewer', 'text': 'valid', 'login': 'viewer'}
++            client.portal.call(bot.direct_events, event)
++            until = time.monotonic() + 3
++            while client.get('/api/trivioza/state').json()['accepted'] == 0 and time.monotonic() < until:
++                time.sleep(.02)
++            assert client.get('/api/trivioza/state').json()['accepted'] == 1
++            assert stream.receive_json()['accepted'] == 1
++
++
++def test_configured_overlay_origin_is_read_only(monkeypatch, tmp_path):
++    origin = 'https://mymio.live'
++    monkeypatch.setenv('MYMIO_TRIVIOZA_OVERLAY_ORIGIN', origin + '/')
++    app = create_app(tmp_path)
++    package = tmp_path / 'extensions' / 'trivioza' / 'release'
++    for directory in ('site/overlay', 'backend', 'data'):
++        (package / directory).mkdir(parents=True)
++    (package / 'site/overlay/index.html').write_text('Trivioza overlay', encoding='utf-8')
++    (package / 'site/overlay.js').write_text('export const overlay = true;', encoding='utf-8')
++    (package / 'site/flags.svg').write_text('<svg xmlns="http://www.w3.org/2000/svg"/>', encoding='utf-8')
++    (package / 'site/studio.js').write_text('export const studio = true;', encoding='utf-8')
++    (package / 'backend/trivioza_runtime.py').write_text(STUB, encoding='utf-8')
++    (package / 'data/seed.json.gz').write_bytes(b'fixture')
++    (package / 'data/tv-references.json').write_text('{}', encoding='utf-8')
++    with TestClient(app, base_url=ORIGIN, client=('127.0.0.1', 53243)) as client:
++        app.state.extensions.active['trivioza'] = ('0.1.2', package / 'site')
++        public = {'Origin': origin, 'X-Mymio-Launchpad': '1'}
++        assert client.get('/trivioza', headers=public).text == 'Trivioza overlay'
++        assert client.get('/trivioza/overlay.js', headers=public).text == 'export const overlay = true;'
++        assert client.get('/trivioza/flags.svg', headers=public).headers['content-type'] == 'image/svg+xml'
++        assert client.get('/trivioza/studio.js').status_code == 404
++        assert client.get('/trivioza/state', headers=public).json()['phase'] == 'idle'
++        assert client.get('/trivioza/state', headers={'Origin': 'https://example.com'}).status_code == 403
++        assert client.get('/api/trivioza/catalog', headers=public).status_code == 403
++        assert client.get('/api/trivioza/catalog').json()['obs_origin'] == origin
++        assert client.post('/api/trivioza/control', json={'action': 'open'}, headers=public).status_code == 403
++        with client.websocket_connect('/trivioza/ws', headers=public) as overlay:
++            assert overlay.receive_json()['phase'] == 'idle'
++            assert client.post('/api/trivioza/control', json={'action': 'open'}, headers=AUTH).status_code == 200
++            assert overlay.receive_json()['phase'] == 'open'
++        with pytest.raises(WebSocketDisconnect):
++            with client.websocket_connect('/ws/trivioza', headers=public):
++                pass
++
++
++def test_official_packaged_manifest_falls_back_when_github_api_is_limited(monkeypatch):
++    definition = extensions.CATALOG['trivioza']
++    url = definition.repository + '/releases/download/v0.1.3/trivioza.zip'
++    calls = []
++
++    class GitHub:
++        def open(self, request, timeout):
++            calls.append(request.full_url)
++            if request.full_url.startswith('https://api.github.com/'):
++                raise HTTPError(request.full_url, 403, 'rate limited', None, None)
++            return BytesIO(json.dumps({'tag_name': 'v0.1.3', 'assets': [{
++                'name': 'trivioza.zip', 'browser_download_url': url, 'size': 42, 'digest': 'sha256:' + '1' * 64,
++            }]}).encode())
++
++    monkeypatch.setattr(extensions, 'build_opener', lambda *_: GitHub())
++    release = extensions._release(definition)
++    assert release.asset_url == url and release.size == 42 and release.digest == '1' * 64
++    assert calls[-1] == definition.repository + '/releases/latest/download/trivioza-release.json'

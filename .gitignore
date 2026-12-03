@@ -1,0 +1,10 @@
+/dist/
+/host-sdk/
+/ace-upstream/
+/ace-build/
+__pycache__/
+.pytest_cache/
+*.db
+*.db-wal
+*.db-shm
+*.wav
