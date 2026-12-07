@@ -1,6 +1,8 @@
 import { runtimeMessages } from './locale-messages.js';
 import { queueMessages } from './locale-queue-messages.js';
 import { staticMessages } from './locale-static.js';
+import { guideMessages } from './locale-guide.js';
+import { videoMessages } from './locale-video.js';
 
 export const LANGUAGES = Object.freeze({
   en: 'English', pl: 'Polski', de: 'Deutsch', fr: 'Français', it: 'Italiano', sv: 'Svenska', es: 'Español',
@@ -41,7 +43,8 @@ export function setLanguagePreference(choice) {
 }
 
 function message(key, language) {
-  return runtimeMessages[language]?.[key] ?? queueMessages[language]?.[key] ?? staticMessages[language]?.[key];
+  return runtimeMessages[language]?.[key] ?? queueMessages[language]?.[key] ??
+    guideMessages[language]?.[key] ?? staticMessages[language]?.[key] ?? videoMessages[language]?.[key];
 }
 
 export function t(key, values = {}) {

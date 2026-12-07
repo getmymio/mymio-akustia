@@ -5,7 +5,9 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PRIVATE = ('backend/akustia_runtime.py', 'backend/adapters.py')
+PRIVATE = ('backend/akustia_runtime.py', 'backend/adapters.py',
+           'backend/restoration_apollo.py', 'backend/restoration_storm.py', 'backend/vocal_gain.py',
+           'backend/quick_video.py')
 
 
 def main():

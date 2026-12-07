@@ -92,8 +92,8 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y ffmpeg
           fi
-          python -m pip install 'numpy==1.26.4' 'soundfile==0.12.1'
-          python -m unittest discover -s backend
+          python -m pip install 'numpy==1.26.4' 'scipy>=1.14,<2' 'soundfile==0.12.1' 'pytest>=8'
+          python -m pytest -q backend
           node --input-type=module --check < site/jobs.js
           node --input-type=module --check < site/studio.js
           node --test scripts/test_locale.mjs

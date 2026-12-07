@@ -313,10 +313,10 @@ index 314674dcd99be7a2fd5d1f9aeda68756fbe1e067..b605df86a8dd9f8a907a0a30c7b6385d
          self.assertIsNone(setup.install_guard)
 diff --git a/core/mymio_heart/akustia_extension.py b/core/mymio_heart/akustia_extension.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..8a718800d5b3416e3c2891c40d10c2cd25b467fd
+index 0000000000000000000000000000000000000000..de7ca185f276ca5e4b6f14956a64adbf3a53bbfa
 --- /dev/null
 +++ b/core/mymio_heart/akustia_extension.py
-@@ -0,0 +1,302 @@
+@@ -0,0 +1,357 @@
 +"""Local host bridge for the official Akustia extension."""
 +
 +import asyncio
@@ -344,12 +344,24 @@ index 0000000000000000000000000000000000000000..8a718800d5b3416e3c2891c40d10c2cd
 +router = APIRouter(prefix='/api/akustia', tags=['Akustia'])
 +logger = logging.getLogger(__name__)
 +UPLOAD_LIMIT = 200 * 1024 * 1024
++VIDEO_IMAGE_LIMIT = 2 * 1024 * 1024
++VIDEO_IMAGE_COUNT = 12
 +MAX_UPLOAD_DURATION = 600
 +MIN_GENERATION_DURATION = 10
 +MAX_GENERATION_DURATION = 180
 +Identifier = Annotated[str, Field(pattern=r'^[a-zA-Z0-9_-]{1,80}$')]
-+Engine = Literal['ace-step', 'demucs', 'seed-vc']
++Engine = Literal['ace-step', 'bs-roformer', 'frcrn', 'apollo', 'storm', 'seed-vc', 'seed-vc-accent']
 +VocalLanguage = Literal['auto', 'en', 'pl', 'de', 'fr', 'it', 'sv', 'es']
++
++
++class VocalProcessing(BaseModel):
++    model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
++    auto_gain: Annotated[bool, Field(strict=True)] = False
++    auto_gain_lufs: Annotated[float, Field(ge=-36, le=-12)] = -18
++    gain_rider: Annotated[bool, Field(strict=True)] = False
++    rider_target_dbfs: Annotated[float, Field(ge=-45, le=-9)] | None = None
++    rider_range_db: Annotated[float, Field(ge=3, le=6)] = 4
++    dynamics: Annotated[bool, Field(strict=True)] = True
 +
 +
 +class JobRequest(BaseModel):
@@ -366,6 +378,9 @@ index 0000000000000000000000000000000000000000..8a718800d5b3416e3c2891c40d10c2cd
 +    source_id: Identifier | None = None
 +    replacement_id: Identifier | None = None
 +    rights_confirmed: bool = False
++    accent_conversion: Annotated[bool, Field(strict=True)] = False
++    vocal_restoration: Literal['apollo', 'storm'] = 'apollo'
++    vocal_processing: VocalProcessing | None = None
 +    vocal_gain_db: Annotated[float, Field(ge=-30, le=12)] = 0
 +    backing_gain_db: Annotated[float, Field(ge=-30, le=12)] = 0
 +    seed: Annotated[int, Field(ge=0, le=2147483647)] | None = None
@@ -499,7 +514,8 @@ index 0000000000000000000000000000000000000000..8a718800d5b3416e3c2891c40d10c2cd
 +    if profile_id and reference_id:
 +        for identifier, _, takes in _voice_references(store):
 +            if identifier == profile_id and reference_id in takes:
-+                return takes[reference_id][1]
++                sample, path = takes[reference_id]
++                return path, sample['language']
 +    raise HTTPException(422, 'Choose an available recording from the selected My Voices profile.')
 +
 +
@@ -570,16 +586,55 @@ index 0000000000000000000000000000000000000000..8a718800d5b3416e3c2891c40d10c2cd
 +    return JSONResponse({'jobs': await asyncio.to_thread(runtime.jobs)}, headers={'Cache-Control': 'no-store'})
 +
 +
++@router.post('/videos', status_code=202)
++async def create_video(request: Request):
++    extension = _authorized(request, changing=True)
++    runtime = await extension.ensure_runtime()
++    if not hasattr(runtime, 'submit_video'):
++        raise HTTPException(409, 'Update Akustia to use Quick Video.')
++    size = request.headers.get('content-length', '')
++    if not size.isdecimal() or int(size) > VIDEO_IMAGE_LIMIT * VIDEO_IMAGE_COUNT + 65536:
++        raise HTTPException(413, 'Choose up to 12 images under 2 MB each after preparation.')
++    async with request.form(max_files=VIDEO_IMAGE_COUNT, max_fields=6) as form:
++        files = form.getlist('images')
++        if not files or any(not isinstance(file, UploadFile) for file in files):
++            raise HTTPException(422, 'Add at least one image.')
++        images = []
++        for file in files:
++            data = await file.read(VIDEO_IMAGE_LIMIT + 1)
++            if len(data) > VIDEO_IMAGE_LIMIT:
++                raise HTTPException(413, 'A prepared image exceeds 2 MB. Try a smaller image.')
++            images.append(data)
++        fields = [form.get(key) for key in ('upload_id', 'job_id', 'name')]
++        if any(value is not None and (not isinstance(value, str) or len(value) > 80)
++               for value in fields):
++            raise HTTPException(422, 'Choose an Akustia audio result or upload a track.')
++        try:
++            return await runtime.submit_video(images, form.get('mode', 'cards'),
++                                              form.get('position', 'bottom-left'), form.get('transition', 'cut'),
++                                              *fields)
++        except (OSError, ValueError, RuntimeError) as error:
++            raise _problem(error) from None
++
++
 +@router.post('/jobs', status_code=202)
 +async def submit(payload: JobRequest, request: Request):
 +    runtime = await _authorized(request, changing=True).ensure_runtime()
++    accent = payload.accent_conversion
++    if accent and (payload.kind != 'replace' or payload.voice != 'profile'
++                   or payload.language != 'pl' or payload.replacement_id):
++        raise HTTPException(422, 'Choose Replace vocals, a Polish My Voices recording, and Polish accent conversion.')
 +    reference = None
++    reference_language = None
 +    if payload.voice == 'profile' and payload.kind != 'music' and not payload.replacement_id:
-+        reference = await asyncio.to_thread(
++        reference, reference_language = await asyncio.to_thread(
 +            _select_reference, request.app.state.store, payload.profile_id, payload.reference_id,
 +        )
 +    try:
 +        spec = payload.model_dump(exclude_none=True)
++        if accent:
++            return await runtime.submit(spec, reference, reference_language=reference_language)
++        spec.pop('accent_conversion', None)
 +        if (payload.language == 'auto' or payload.kind == 'replace' or payload.source_id
 +                or (payload.kind == 'music' and payload.instrumental)):
 +            spec.pop('language', None)
@@ -785,7 +840,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..478edccd1974a68790cde479b151643368effa4d
 --- /dev/null
 +++ b/core/mymio_heart/extensions.py
-@@ -0,0 +1,357 @@
+@@ -0,0 +1,359 @@
 +"""Download and activate versioned Mymio extensions."""
 +
 +import asyncio
@@ -837,6 +892,7 @@ index 0000000000000000000000000000000000000000..478edccd1974a68790cde479b1516433
 +    required_files: tuple[str, ...] = ('index.html',)
 +    private_files: tuple[str, ...] = ()
 +    website_url: str | None = None
++    optional_private_files: tuple[str, ...] = ()
 +
 +    def complete(self, package: Path) -> bool:
 +        return all(
@@ -862,7 +918,8 @@ index 0000000000000000000000000000000000000000..478edccd1974a68790cde479b1516433
 +    Extension('akustia', 'Akustia', 'Create music and singing, or replace the vocal in an existing track.',
 +              '/live/akustia/', ('index.html',),
 +              ('backend/akustia_runtime.py', 'backend/adapters.py'),
-+              f'{GITHUB}/mymio-akustia#readme'),
++              f'{GITHUB}/mymio-akustia#readme',
++              ('backend/restoration_apollo.py', 'backend/restoration_storm.py', 'backend/vocal_gain.py', 'backend/quick_video.py')),
 +)}
 +
 +
@@ -966,7 +1023,7 @@ index 0000000000000000000000000000000000000000..478edccd1974a68790cde479b1516433
 +
 +def _unpack(archive: Path, destination: Path, extension: Extension, release: Release,
 +            stop: threading.Event, deadline: float) -> None:
-+    private_files = frozenset(extension.private_files)
++    private_files = frozenset((*extension.private_files, *extension.optional_private_files))
 +    private_dirs = {str(Path(name).parent).replace(os.sep, '/') for name in private_files}
 +    with ZipFile(archive) as package:
 +        items = package.infolist()
@@ -1528,10 +1585,10 @@ index 3b7ef792049b87fd6c1ecd1e711cfe1b509cbfb6..bef05a31b488373b1f621c4058e7c83f
    "python-socketio[asyncio-client]>=5.13,<6", "aiohttp>=3.11,<4", "websockets>=14,<18",
 diff --git a/core/tests/test_akustia_extension.py b/core/tests/test_akustia_extension.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..ca0b653529eb7e25337a3046713185a087c90ebf
+index 0000000000000000000000000000000000000000..8148e28b3fac5dee6727ace1ea3cc7b0b58ac54f
 --- /dev/null
 +++ b/core/tests/test_akustia_extension.py
-@@ -0,0 +1,158 @@
+@@ -0,0 +1,171 @@
 +"""Exercise the host's private My Voices and job boundary with a fixture runtime."""
 +
 +from fastapi.testclient import TestClient
@@ -1566,12 +1623,13 @@ index 0000000000000000000000000000000000000000..ca0b653529eb7e25337a3046713185a0
 +        assert name == 'song.wav'
 +        return {'id':'source', 'name':name, 'duration':10}
 +
-+    async def submit(self, request, reference):
++    async def submit(self, request, reference, *, reference_language=None):
 +        if request.get('voice') == 'profile':
 +            assert reference.read_bytes() == b'approved take'
 +        (self.home / 'mix.wav').write_bytes(b'completed asset')
 +        row = {'id':'job1', 'kind':request['kind'], 'status':'completed',
-+               'language': request.get('language'),
++               'language': request.get('language'), 'reference_language': reference_language,
++               'accent_conversion': request.get('accent_conversion', False),
 +               'artifacts':[{'name':'mix.wav', 'url':'/api/akustia/jobs/job1/assets/mix.wav'}]}
 +        self.rows.append(row)
 +        return row
@@ -1650,11 +1708,23 @@ index 0000000000000000000000000000000000000000..ca0b653529eb7e25337a3046713185a0
 +        assert client.get('/api/akustia/jobs/job1/assets/other.wav').status_code == 404
 +        assert client.get('/live/akustia/backend/adapters.py').status_code == 404
 +        assert client.post('/api/akustia/engines/ace-step/setup', json={'device': 'cpu'}, headers=AUTH).status_code == 202
++        assert client.post('/api/akustia/engines/seed-vc-accent/setup', json={'device': 'cpu'}, headers=AUTH).status_code == 202
++        replacement = {**request, 'kind': 'replace', 'language': 'pl'}
++        ordinary = client.post('/api/akustia/jobs', json=replacement, headers=AUTH).json()
++        assert ordinary['language'] is None and ordinary['reference_language'] is None
++        accent = {**replacement, 'accent_conversion': True}
++        opted_in = client.post('/api/akustia/jobs', json=accent, headers=AUTH)
++        assert opted_in.status_code == 202
++        assert opted_in.json()['accent_conversion'] is True
++        assert opted_in.json()['language'] == opted_in.json()['reference_language'] == 'pl'
++        for change in ({'language': 'fr'}, {'accent_conversion': 'true'}, {'kind': 'vocals'},
++                       {'reference_language': 'pl'}, {'replacement_id': 'upload'}):
++            assert client.post('/api/akustia/jobs', json={**accent, **change}, headers=AUTH).status_code == 422
 +        assert client.post('/api/akustia/jobs/job1/cancel', headers=AUTH).json()['status'] == 'cancelled'
 +        assert 'akustia' not in store.data
 +
 +        prepared.unlink()
-+        assert akustia_extension._select_reference(store, 'voice', 'take') == good
++        assert akustia_extension._select_reference(store, 'voice', 'take') == (good, 'pl')
 +
 +
 +def test_vocal_language_reaches_singing_but_not_other_workflows(tmp_path):

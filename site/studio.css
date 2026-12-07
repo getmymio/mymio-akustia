@@ -81,6 +81,7 @@ a { color: var(--accent); text-underline-offset: 0.22em; }
 .composer-header h2 { font-size: 1.36rem; letter-spacing: -0.025em; }
 .composer-header p, .input-note { font-size: 0.88rem; color: var(--muted); }
 .composer-header p { margin-top: 4px; }
+.composer-header .text-button { margin-top: 8px; }
 #render-form .upload-limit { margin-top: 5px; }
 #lyrics-help { font-weight: 400; }
 .vocal-language { max-width: 300px; }
@@ -218,6 +219,20 @@ details[open] summary { margin-bottom: 12px; }
 .artifact { border-top: 1px solid var(--edge); padding: 7px 0 0; }
 .artifact > div { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; font-size: 0.85rem; margin-bottom: 5px; }
 .artifact a { white-space: nowrap; }
+.artifact > div { flex-wrap: wrap; }
+.artifact video { display: block; width: 100%; border-radius: 8px; background: #161616; }
+#open-quick-video { margin: 0 0 10px; }
+.video-image-order { margin: 0; padding-inline-start: 1.5rem; }
+.video-image-order li { padding-block: 3px; overflow-wrap: anywhere; }
+.video-image-order li > span + span { margin-inline-start: .65rem; white-space: nowrap; }
+.video-image-order button { padding: 2px 7px; }
+.video-preview { position: relative; margin: 0; aspect-ratio: 16 / 9; background: #161616; overflow: hidden; border-radius: 8px; }
+.video-preview-image { width: 100%; height: 100%; display: block; object-fit: contain; }
+#video-preview-label { position: absolute; width: 19.1667%; }
+.video-preview[data-position$="left"] #video-preview-label { left: 3.75%; }
+.video-preview[data-position$="right"] #video-preview-label { right: 3.75%; }
+.video-preview[data-position^="top"] #video-preview-label { top: 5.5556%; }
+.video-preview[data-position^="bottom"] #video-preview-label { bottom: 5.5556%; }
 
 dialog {
   width: min(620px, calc(100% - 24px));
@@ -239,6 +254,21 @@ dialog::backdrop { background: rgb(0 0 0 / 66%); }
 .engine h3 { font-size: 0.98rem; }
 .engine-controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; margin-top: 10px; }
 .engine-controls label { min-width: min(160px, 100%); }
+.setup-task-note { margin-top: 7px; }
+.restoration-field select { max-width: 22rem; }
+.vocal-processing-stages { display: grid; gap: 11px; margin-top: 11px; }
+.vocal-processing-stage + .vocal-processing-stage { border-top: 1px solid var(--edge); padding-top: 11px; }
+.vocal-processing-stage .input-note { margin: 3px 0 0; }
+#vocal-auto-gain-settings, #vocal-gain-rider-settings { margin-top: 8px; max-width: 26rem; }
+#setup-restoration-field { margin-bottom: 12px; }
+.setup-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 15px; }
+#setup-model-title { font-size: 1rem; margin-bottom: 9px; }
+#setup-models > .form-status { margin-bottom: 10px; }
+.workflow-guide-steps { display: grid; gap: 11px; padding-left: 22px; margin: 0; }
+.workflow-guide-steps li { padding: 11px 13px; border: 1px solid var(--edge); border-radius: 9px; background: var(--canvas); }
+.workflow-guide-steps li::marker { color: var(--accent); font-size: 0.86rem; font-weight: 600; }
+.workflow-guide-steps h3 { font-size: 0.96rem; }
+.workflow-guide-steps p { margin-top: 3px; color: var(--muted); font-size: 0.89rem; }
 
 @media (max-width: 850px) {
   .work-grid { grid-template-columns: minmax(0, 1fr); }

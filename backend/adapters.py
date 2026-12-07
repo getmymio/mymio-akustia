@@ -9,6 +9,7 @@ import ctypes
 from dataclasses import dataclass
 from functools import lru_cache
 import hashlib
+from importlib.metadata import PackageNotFoundError, version
 import json
 import ntpath
 import os
@@ -19,6 +20,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -46,12 +48,23 @@ SEED_ARCHIVE_SIZE = 49003480
 SEED_ARCHIVE_SHA = "72a27a1d20efec1489041eac2854e3e1c9c23d650ac15900821ad3ab367f0290"
 SEED_REVISION = "257283f9f41585055e8f858fba4fd044e5caed6e"
 SEED_CHECKPOINT = "DiT_seed_v2_uvit_whisper_base_f0_44k_bigvgan_pruned_ft_ema_v2.pth"
+# The pinned Seed-VC V1 and streaming V2 entry points use the first 25 seconds.
+SEED_REFERENCE_MAX_SECONDS = 25
 SEED_CONFIG = "config_dit_mel_seed_uvit_whisper_base_f0_44k.yml"
-DEMUCS_MODEL = "955717e8-8726e21a.th"
-DEMUCS_URL = "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/" + DEMUCS_MODEL
-DEMUCS_SIZE = 84141911
-DEMUCS_SHA = "8726e21a993978c7ba086d3872e7608d7d5bfca646ca4aca459ffda844faa8b4"
-STAGES = {"ace-step": "Music generation", "demucs": "Vocal separation", "seed-vc": "Singing voice conversion"}
+SEPARATION_ENGINE = "bs-roformer"
+FRCRN_ENGINE = "frcrn"
+RESTORATION_ENGINES = {"apollo": "Apollo (Fast)", "storm": "StoRM (Slow)"}
+ROFORMER_VERSION = "v0.1.0"
+ROFORMER_REPO = "chenmozhijin/BSRoformer.cpp"
+ROFORMER_REVISION = "9bc935c477c22b89972374eca096a6311405350c"
+ROFORMER_CONFIG_REVISION = "a939b38dcf606c6e444aadacd133ef741e4df507"
+ACCENT_ENGINE = "seed-vc-accent"
+STAGES = {"ace-step": "Music generation", SEPARATION_ENGINE: "Vocal separation", FRCRN_ENGINE: "FRCRN vocal cleanup",
+          **RESTORATION_ENGINES,
+          "seed-vc": "Singing voice conversion",
+          ACCENT_ENGINE: "Seed-VC V2 Polish accent conversion"}
+PYTHON_OVERRIDES = {"seed-vc": "AKUSTIA_SEED_VC_PYTHON", FRCRN_ENGINE: "AKUSTIA_FRCRN_PYTHON",
+                    ACCENT_ENGINE: "AKUSTIA_SEED_VC_PYTHON"}
 PYTORCH_DISTRIBUTIONS = {"cpu": ("2.8.0", "0.23.0", "cpu"), "cuda": ("2.4.0", "0.19.0", "cu124")}
 
 
@@ -60,6 +73,47 @@ class Weight:
     name: str
     size: int
     sha256: str
+
+
+ROFORMER_MODEL = Weight("viperx-317-fp16.gguf", 320092768,
+                        "82ebeb046148b7796fab51dc9c1bc214332fcb9f60bce4de30f8a48a8e809e5d")
+ROFORMER_CHECKPOINT = Weight("model_bs_roformer_ep_317_sdr_12.9755.ckpt", 639331213,
+                             "5b84f37e8d444c8cb30c79d77f613a41c05868ff9c9ac6c7049c00aefae115aa")
+ROFORMER_CONFIG = Weight("model_bs_roformer_ep_317_sdr_12.9755.yaml", 1881,
+                         "42e5635ceab7287b83d9591c9880966f0b61cff26a0a40a29d236bacb32e5f2c")
+ROFORMER_CONVERTER = Weight("convert_to_gguf.py", 24067,
+                            "9e338fcec8a620f7f392e4ac6de993e975a18cfecace86abde02d369ef7bea2d")
+ROFORMER_RELEASES = {
+    ("Windows", "x64", "cpu"): Weight("BSRoformer-windows-x64-msvc.zip", 671031,
+                                      "e002811d56605bce6a51c275cf8f9ba447a3707771289ea6fbcca7f4d3e9ba1f"),
+    ("Windows", "x64", "vulkan"): Weight("BSRoformer-windows-vulkan.zip", 22779026,
+                                         "a47653911eb17f68e65bce15aed6c4f1bd277a5fbd48293c4e54f0b005b869a7"),
+    ("Linux", "x64", "cpu"): Weight("BSRoformer-linux-x64-cpu.tar.xz", 640204,
+                                    "bc0f20237b9ed263582ebd0844dfc7dbb61309a67c31f4a8d7ba156e21292c77"),
+    ("Linux", "x64", "vulkan"): Weight("BSRoformer-linux-vulkan.tar.xz", 5900692,
+                                       "bee2e9b5dd322b8d4fe1081583ce41709c2c1341550bbb557073c1216fef3e85"),
+    ("Linux", "arm64", "cpu"): Weight("BSRoformer-linux-arm64-cpu.tar.xz", 583476,
+                                      "f77537a1b990d1d48036bc2c8ce8c354530ba2476903ec6177ed0d1fd60079ea"),
+    ("Darwin", "x64", "cpu"): Weight("BSRoformer-macos-x64.tar.xz", 780976,
+                                     "9672c9c10128df822395fb7ef2a1a52f5ed7becbae2af349351a38a1af333379"),
+    ("Darwin", "arm64", "cpu"): Weight("BSRoformer-macos-arm64.tar.xz", 636996,
+                                       "d0fc45181d31dcceea99c3828378f4a7376e52e7fdbc43e29a07e806785b4c9a"),
+}
+FRCRN_REVISION = "3766e6a64b0d8cb58f08d913d617bf129f11ed53"
+FRCRN_REPOSITORY = "alibabasglab/FRCRN_SE_16K"
+FRCRN_MODEL = Weight("last_best_checkpoint.pt", 161053751,
+                      "b22256adbb91b68cf5a3db8f6657a4fb17066eecd5f069803e59c186c1cf3ebb")
+FRCRN_SOURCE = ("https://raw.githubusercontent.com/modelscope/ClearerVoice-Studio/"
+                 "6b3774dc79c46ae8bed2a4fa5f706f0ac8c75c61/clearvoice/clearvoice/models/frcrn_se/")
+FRCRN_MODULES = (
+    Weight("__init__.py", 46, "d49ee4c5338707963a9b4ac4689fc1fa5064c560d943dafbe183e066db236dc8"),
+    Weight("frcrn.py", 10685, "17f83883f0a3ce2dc5498cbc58e65aedafeba37ec2da221fec01f773e67b4603"),
+    Weight("conv_stft.py", 12734, "683ead65ab66688dfcd7a595d7235cda391a1428e7121d7ed06adca4b2494953"),
+    Weight("complex_nn.py", 17953, "3dcda8502c6d588493a59dcb0910624a088be3e1c8b82b9d4b9408e1c5f3b5cb"),
+    Weight("se_layer.py", 3315, "265384bdcf473b4f96e8fe166ff76b52a8fd12cc809da7da38c76a18862c68c0"),
+    Weight("unet.py", 18933, "45bbfe65da07f49a529b4ca23b7e01bceb477efce7aa07c6fa8968ebccb9431e"),
+)
+FRCRN_RATE = 16000
 
 
 # The exact public GGUFs at ACE_REVISION. The bundled tokenizer, DiT metadata and
@@ -96,6 +150,37 @@ SEED_PACKAGES = (
     "munch==4.0.0", "einops==0.8.0", "descript-audio-codec==1.0.0",
     "transformers==4.46.3", "soundfile==0.12.1", "pyyaml==6.0.2",
 )
+SEED_ACCENT_PACKAGES = ("hydra-core==1.3.2", "omegaconf==2.3.0", "pydub==0.25.1")
+SEED_ACCENT_ASSETS = (
+    ("Plachta/Seed-VC", SEED_REVISION, "voice-conversion", (
+        Weight("v2/cfm_small.pth", 353349694, "73ae18615dc8cb01710086629973198226dedc63ebeaab0aee17863d767b3474"),
+        Weight("v2/ar_base.pth", 358846893, "42e2afabf97e5d856580af1f81a9705423b4fb21bb9475cece9925b62355cc5c"),
+    )),
+    ("Plachta/ASTRAL-quantization", "4a2e9679f76eb03753adc8c503e3c23bb9c22f26", "astral", (
+        Weight("bsq32/bsq32_light.pth", 78156693, "b01d6ba14a7af57ecc02b3eb5897a7e2abdaefab06b3f218d6709dc98b0e83a3"),
+        Weight("bsq2048/bsq2048_light.pth", 78181599, "d7953115a60609c72a50bc79e88aa7248ffd4444b3912f89e8375ec1c6485fc6"),
+    )),
+    ("facebook/hubert-large-ll60k", "ff022d095678a2995f3c49bab18a96a9e553f782", "hubert", (
+        Weight("config.json", 1600, "52e48f7f44bf7f1be327cc3e82368681acf0cc8c5538d757eae9e6685bfe2b16"),
+        Weight("preprocessor_config.json", 212, "a2254a5b58f72cd4de3632f8eee64f3f098b7c1402128d2f419e7d00ae13e335"),
+        Weight("pytorch_model.bin", 1261920069, "45a299050945479a68cffe2ab7a63fd08931718ba18f05a42dbb86a5164178e0"),
+    )),
+    ("nvidia/bigvgan_v2_22khz_80band_256x", "633ff708ed5b74903e86ff1298cf4a98e921c513", "vocoder", (
+        Weight("config.json", 1405, "88a1f47acf747db0b21e97a389d838566147f7a5464583ff5c8d819d870f03ee"),
+        Weight("bigvgan_generator.pt", 449228171, "e95ba25972d3de0628d99cd156e9315a9c018899bf739988959ebe3544080ced"),
+    )),
+    ("openai/whisper-small", "973afd24965f72e36ca33b3055d56a652f456b4d", "tokenizer", (
+        Weight("config.json", 1967, "e6a2b489da1b5aed65a8eb8d1e7466fa867ad5643a8bc138ba708bd56b2875c4"),
+        Weight("tokenizer_config.json", 282683, "2a4c4281cf9f51ac6ccc406fdc711a087afe6530f671fa7b80953edc498275ce"),
+        Weight("tokenizer.json", 2480466, "27fc476bfe7f17299480be2273fc0608e4d5a99aba2ab5dec5374b4482d1a566"),
+        Weight("special_tokens_map.json", 2194, "e67ae3a0aaa99abcd9f187138e12db1f65c16a14761c50ef10eef2c174a7a691"),
+        Weight("added_tokens.json", 34604, "9715fd2243b6f06a5858b5e32950d2853f73dd5bc201aafcf76f5082a2d8acd1"),
+        Weight("merges.txt", 493869, "2df2990a395e35e8dfbc7511e08c12d56018d8d04691e0133e5d63b21e154dc6"),
+        Weight("vocab.json", 835550, "8f680bba319e01a653d2e8a5dbc17a9157179e0576e6ce74ce0c06356c6e24f9"),
+        Weight("normalizer.json", 52666, "bf1c507dc8724ca9cf9903640dacfb69dae2f00edee4f21ceba106a7392f26dd"),
+    )),
+    (SEED_DEPENDENCIES[1][0], SEED_DEPENDENCIES[1][1], "speaker", SEED_DEPENDENCIES[1][3]),
+)
 
 # The pinned upstream CLI hardcodes FP16 for the Whisper encoder. Its CPU
 # kernels are substantially slower in FP16. Keep the upstream source intact
@@ -119,6 +204,76 @@ def load_cpu_whisper(*args, **kwargs):
 WhisperModel.from_pretrained = staticmethod(load_cpu_whisper)
 torch.backends.mps.is_available = lambda: False
 runpy.run_path('inference.py', run_name='__main__')
+"""
+SEED_ACCENT_ENTRY = """
+import os
+from pathlib import Path
+import sys
+
+import numpy as np
+import soundfile as sf
+import torch
+from hydra.utils import instantiate
+from omegaconf import OmegaConf
+
+# Load upstream code only from the pinned installation used as the working directory.
+sys.path.insert(0, os.getcwd())
+from modules.v2 import vc_wrapper
+
+root, source, reference, output, device_name, seed = sys.argv[1:]
+root = Path(root)
+device = torch.device(device_name)
+torch.set_num_threads(int(os.environ['OMP_NUM_THREADS']))
+torch.manual_seed(int(seed))
+dtype = torch.float32
+
+config = OmegaConf.load('configs/v2/vc_wrapper.yaml')
+for name in ('content_extractor_narrow', 'content_extractor_wide'):
+    config[name].tokenizer_name = str(root / 'tokenizer')
+    config[name].ssl_model_name = str(root / 'hubert')
+config.vocoder.pretrained_model_name_or_path = str(root / 'vocoder')
+
+local_assets = {
+    ('Plachta/ASTRAL-quantization', 'bsq32/bsq32_light.pth'): root / 'astral/bsq32/bsq32_light.pth',
+    ('Plachta/ASTRAL-quantization', 'bsq2048/bsq2048_light.pth'): root / 'astral/bsq2048/bsq2048_light.pth',
+    ('funasr/campplus', 'campplus_cn_common.bin'): root / 'speaker/campplus_cn_common.bin',
+}
+
+
+def local_asset(repo_id, model_filename, config_filename=None):
+    if config_filename is not None:
+        raise ValueError('Unexpected Seed-VC V2 configuration download')
+    return str(local_assets[repo_id, model_filename])
+
+
+vc_wrapper.load_custom_model_from_hf = local_asset
+print('Loading Seed-VC V2 accent and speech models', flush=True)
+model = instantiate(config)
+model.load_checkpoints(
+    cfm_checkpoint_path=str(root / 'voice-conversion/v2/cfm_small.pth'),
+    ar_checkpoint_path=str(root / 'voice-conversion/v2/ar_base.pth'),
+)
+model.to(device).eval()
+model.setup_ar_caches(max_batch_size=1, max_seq_len=4096, dtype=dtype, device=device)
+
+print('Applying the Polish reference accent to the spoken guide.', flush=True)
+result = None
+for _, completed in model.convert_voice_with_streaming(
+    source_audio_path=source, target_audio_path=reference, diffusion_steps=25,
+    length_adjust=1.0, intelligebility_cfg_rate=0.7, similarity_cfg_rate=0.7,
+    top_p=0.8, temperature=0.85, repetition_penalty=1.1,
+    convert_style=True, anonymization_only=False, device=device, dtype=dtype, stream_output=True,
+):
+    if completed is not None:
+        result = completed
+if result is None:
+    sys.exit('AKUSTIA_UNUSABLE_VOICE_WAVE')
+rate, audio = result
+if not np.isfinite(audio).all():
+    sys.exit('AKUSTIA_NONFINITE_WAVE')
+if not audio.size or float(np.var(audio, dtype=np.float64)) <= 1e-10:
+    sys.exit('AKUSTIA_UNUSABLE_VOICE_WAVE')
+sf.write(output, audio, rate, subtype='PCM_16')
 """
 SEED_AUDIO_VALIDATION = """
 import sys
@@ -149,25 +304,6 @@ samples = torch.ones((5000, 10)).transpose(0, 1)
 if torch.isfinite(samples).sum().item() != samples.numel() or samples.sum().item() != samples.numel():
     sys.exit('AKUSTIA_CPU_ARITHMETIC_FAILED')
 """
-# The checksum-pinned htdemucs archive stores one Demucs class and NumPy
-# metadata. Keep PyTorch's weights-only reader and authorize those exact
-# types only while this private CPU subprocess loads its model.
-DEMUCS_CPU_ENTRY = """
-from fractions import Fraction
-import os
-import runpy
-
-import numpy as np
-import torch
-from demucs.htdemucs import HTDemucs
-
-torch.set_num_threads(int(os.environ['OMP_NUM_THREADS']))
-checkpoint_types = [Fraction, np.dtype, np.core.multiarray.scalar, type(np.dtype('float64')), HTDemucs]
-with torch.serialization.safe_globals(checkpoint_types):
-    runpy.run_module('demucs', run_name='__main__')
-"""
-
-
 def _check_cancel(stop: threading.Event) -> None:
     if stop.is_set():
         raise InterruptedError("Akustia job was cancelled.")
@@ -179,6 +315,189 @@ def _present(path: Path, size: int) -> bool:
         return path.is_file() and (actual == size if size else actual > 0)
     except OSError:
         return False
+
+
+@lru_cache(maxsize=16)
+def _pinned_digest(path: Path, size: int, mtime_ns: int, ctime_ns: int) -> str:
+    # The stat values keep the cache key tied to this file revision.
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _pinned_asset_ready(path: Path, weight: Weight) -> bool:
+    try:
+        stat = path.stat()
+        return stat.st_size == weight.size and _pinned_digest(
+            path, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+        ) == weight.sha256
+    except OSError:
+        return False
+
+
+def _roformer_release(device: str) -> Weight | None:
+    machine = platform.machine().lower()
+    architecture = {"amd64": "x64", "x86_64": "x64", "arm64": "arm64", "aarch64": "arm64"}.get(machine)
+    return ROFORMER_RELEASES.get((platform.system(), architecture, device))
+
+
+def _roformer_converter_supported() -> bool:
+    return platform.system() != "Darwin" or platform.machine().lower() not in ("x86_64", "amd64")
+
+
+def _extract_roformer(archive: Path, destination: Path, executable: str, stop: threading.Event) -> None:
+    with (zipfile.ZipFile(archive) if archive.suffix == ".zip" else tarfile.open(archive, "r:xz")) as bundle:
+        if isinstance(bundle, zipfile.ZipFile):
+            entries = [(item.filename, item.file_size, not item.is_dir(), item) for item in bundle.infolist()]
+            reader = bundle.open
+        else:
+            entries = [(item.name, item.size, item.isfile(), item) for item in bundle.getmembers()]
+            reader = bundle.extractfile
+        if len(entries) > 32 or sum(size for _, size, _, _ in entries) > 256 * 1024 * 1024:
+            raise RuntimeError("The BS-RoFormer archive contains unexpected files.")
+        found = set()
+        for name, _, regular, item in entries:
+            allowed = name == executable or re.fullmatch(r"(?:lib)?ggml[\w.-]*\.(?:dll|so(?:\.\d+)*|dylib)", name)
+            if not regular or not allowed or name.casefold() in found:
+                raise RuntimeError("The BS-RoFormer archive contains an unexpected path or file.")
+            _check_cancel(stop)
+            target = destination / name
+            with reader(item) as content, target.open("xb") as output:
+                shutil.copyfileobj(content, output)
+            if name == executable:
+                target.chmod(0o755)
+            found.add(name.casefold())
+        if executable.casefold() not in found:
+            raise RuntimeError("The BS-RoFormer archive is missing its runner.")
+
+
+def _resample_blocks(source, target_rate: int, stop: threading.Event):
+    """Resample stereo in bounded blocks with an aligned filter context."""
+    from math import gcd
+
+    import numpy as np
+    from scipy.signal import resample_poly
+
+    common = gcd(source.samplerate, target_rate)
+    up, down = target_rate // common, source.samplerate // common
+    block = source.samplerate * 8
+    # The context is an integer number of filter phases at both sample rates.
+    context = down * max(1, source.samplerate // (20 * down))
+    for start in range(0, source.frames, block):
+        _check_cancel(stop)
+        end = min(source.frames, start + block)
+        head = max(0, start - context)
+        tail = min(source.frames, end + context)
+        source.seek(head)
+        samples = source.read(tail - head, dtype="float32", always_2d=True)
+        if len(samples) != tail - head or not np.isfinite(samples).all():
+            raise RuntimeError("The vocal processor encountered invalid audio samples.")
+        rendered = resample_poly(samples, up, down, axis=0)
+        first = (start - head) * up // down
+        last = ((end - head) * up + down - 1) // down
+        yield rendered[first:last]
+
+
+@lru_cache(maxsize=1)
+def _host_frcrn_python() -> Path | None:
+    if sys.version_info[:2] != (3, 11):
+        return None
+    try:
+        if version("torch").split("+", 1)[0] != PYTORCH_DISTRIBUTIONS["cpu"][0]:
+            return None
+        for package in ("numpy", "scipy", "soundfile"):
+            version(package)
+    except PackageNotFoundError:
+        return None
+    executable = Path(sys.executable)
+    console = executable.with_name("python.exe")
+    if executable.name.lower() == "pythonw.exe" and console.is_file():
+        return console
+    return executable
+
+
+def _frcrn_windows(audio, predict, on_window: Callable[[int, int], None]):
+    """The audition's eight-second windows and two-second stereo crossfades."""
+    import numpy as np
+
+    window = FRCRN_RATE * 8
+    overlap = FRCRN_RATE * 2
+    border = overlap // 2
+    padded = np.pad(audio, ((border, border), (0, 0)), mode="reflect")
+    starts = range(0, len(padded), window - overlap)
+    fade = np.sin(np.linspace(0, np.pi / 2, overlap, dtype=np.float32)) ** 2
+    mixed = np.zeros_like(padded)
+    gain = np.zeros(len(padded), dtype=np.float32)
+    for index, start in enumerate(starts):
+        length = min(window, len(padded) - start)
+        chunk = padded[start:start + length]
+        if length < window:
+            chunk = np.pad(chunk, ((0, window - length), (0, 0)), mode="reflect")
+        blend = np.ones(window, dtype=np.float32)
+        if index:
+            blend[:overlap] = fade
+        if index + 1 < len(starts):
+            blend[-overlap:] = 1 - fade
+        gain[start:start + length] += blend[:length]
+        for channel in range(2):
+            estimate = np.asarray(predict(np.ascontiguousarray(chunk[:, channel])), dtype=np.float32)
+            if (estimate.ndim != 1 or abs(len(estimate) - window) > 320 or not np.isfinite(estimate).all()):
+                raise RuntimeError("FRCRN returned audio with invalid samples or timing.")
+            if len(estimate) < window:
+                estimate = np.pad(estimate, (0, window - len(estimate)))
+            mixed[start:start + length, channel] += estimate[:length] * blend[:length]
+        on_window(index + 1, len(starts))
+    middle = slice(border, border + len(audio))
+    if np.any(gain[middle] <= 0):
+        raise RuntimeError("FRCRN skipped part of the vocal timeline.")
+    return mixed[middle] / gain[middle, None]
+
+
+def _frcrn_worker(assets: Path, source: Path, target: Path) -> None:
+    """Run the pinned FRCRN model in its own process and restore the input timeline."""
+    from types import SimpleNamespace
+
+    import numpy as np
+    from scipy.signal import resample_poly
+    import soundfile as sf
+    import torch
+
+    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", "4")))
+    torch.set_num_interop_threads(1)
+    sys.path.insert(0, str(assets))
+    from frcrn_se.frcrn import FRCRN_SE_16K
+
+    with sf.SoundFile(source) as vocal:
+        if (vocal.samplerate, vocal.channels) != (48000, 2) or vocal.frames <= 0:
+            raise RuntimeError("FRCRN needs a 48 kHz stereo vocal stem.")
+        frames = vocal.frames
+        samples = np.concatenate(list(_resample_blocks(vocal, FRCRN_RATE, threading.Event())))
+    # The publisher's FRCRN_SE_16K inference configuration.
+    settings = SimpleNamespace(win_len=640, win_inc=320, fft_len=640, win_type="hann")
+    model = FRCRN_SE_16K(settings).model
+    state = torch.load(assets / FRCRN_MODEL.name, map_location="cpu", weights_only=True, mmap=True)
+    state = state.get("model", state)
+    model.load_state_dict({key.removeprefix("module."): value for key, value in state.items()}, strict=True)
+    del state
+    model.eval()
+
+    def predict(channel):
+        tensor = torch.from_numpy(channel[None, :])
+        return model.inference(tensor).detach().cpu().numpy().reshape(-1)
+
+    with torch.inference_mode():
+        cleaned = _frcrn_windows(samples, predict,
+                                 lambda number, total: print(f"FRCRN_WINDOW {number} {total}", flush=True))
+    del model, samples
+    restored = resample_poly(cleaned, 3, 1, axis=0)[:frames]
+    if restored.shape != (frames, 2) or not np.isfinite(restored).all():
+        raise RuntimeError("FRCRN did not preserve the vocal timeline.")
+    peak = float(np.max(np.abs(restored)))
+    if peak < 1 / 32768:
+        raise RuntimeError("AKUSTIA_UNUSABLE_VOICE_WAVE: FRCRN produced a silent stem.")
+    if peak > 32767 / 32768:
+        restored *= (32767 / 32768) / peak
+        print("FRCRN_HEADROOM", flush=True)
+    sf.write(target, restored, 48000, subtype="PCM_16")
 
 
 def _asset_url(repo: str, revision: str, file: str) -> str:
@@ -404,9 +723,11 @@ class Engines:
         return Path(os.environ.get("AKUSTIA_SEED_VC_DIR", self.runtime / "seed-vc")).expanduser().resolve()
 
     def _python(self, engine: str, device: str) -> Path:
-        override = os.environ.get({"demucs": "AKUSTIA_DEMUCS_PYTHON", "seed-vc": "AKUSTIA_SEED_VC_PYTHON"}[engine])
+        override = os.environ.get(PYTHON_OVERRIDES[engine])
         if override:
             return Path(override).expanduser().resolve()
+        if engine == FRCRN_ENGINE and (host := _host_frcrn_python()) is not None:
+            return host
         suffix = "Scripts/python.exe" if os.name == "nt" else "bin/python"
         return self.runtime / f"python-{device}" / suffix
 
@@ -424,7 +745,7 @@ class Engines:
         path = self._settings_path(engine)
         temporary = path.with_suffix(".tmp")
         settings = {"device": device}
-        if engine != "ace-step":
+        if engine not in ("ace-step", SEPARATION_ENGINE):
             settings["torch_version"] = PYTORCH_DISTRIBUTIONS[device][0]
         temporary.write_text(json.dumps(settings), encoding="utf-8")
         temporary.replace(path)
@@ -434,6 +755,16 @@ class Engines:
         return self._python(engine, device).is_file() and self._settings(engine).get("torch_version") == expected
 
     def _device(self, engine: str, candidate: str | None = None) -> str:
+        if engine == FRCRN_ENGINE or engine in RESTORATION_ENGINES:
+            if candidate in (None, "", "auto", "cpu"):
+                return "cpu"
+            raise RuntimeError(f"{STAGES[engine]} runs on CPU. Choose CPU in Akustia setup.")
+        if engine == SEPARATION_ENGINE:
+            saved = self._settings(engine).get("device", "auto")
+            device = candidate or (saved if saved in ("auto", "cpu", "vulkan") else "auto")
+            if device in ("auto", "cpu", "vulkan"):
+                return device
+            raise RuntimeError("BS-RoFormer supports CPU or Vulkan. Choose Automatic or CPU in Akustia setup.")
         supported = ("cpu", "vulkan", "cuda") if engine == "ace-step" else ("cpu", "cuda")
         saved = self._settings(engine).get("device")
         device = saved if saved in supported else "cpu"
@@ -443,8 +774,52 @@ class Engines:
             raise RuntimeError(f"{STAGES[engine]} does not support the selected device. Choose CPU in Akustia setup.")
         return device
 
-    def _demucs_cache(self) -> Path:
-        return self.models / "demucs"
+    def _roformer_tool(self, device: str) -> Path:
+        suffix = ".exe" if os.name == "nt" else ""
+        return self.runtime / SEPARATION_ENGINE / ROFORMER_VERSION / device / f"bs_roformer-cli{suffix}"
+
+    def _roformer_model(self) -> Path:
+        return self.models / SEPARATION_ENGINE / ROFORMER_MODEL.name
+
+    def _frcrn_assets(self) -> Path:
+        return self.models / FRCRN_ENGINE
+
+    @staticmethod
+    def _restoration_module(engine: str):
+        if engine == "apollo":
+            from . import restoration_apollo
+            return restoration_apollo
+        if engine == "storm":
+            from . import restoration_storm
+            return restoration_storm
+        raise ValueError("Choose Apollo or StoRM for vocal restoration.")
+
+    def _restoration_options(self, stop: threading.Event, report: Report) -> dict:
+        return {"runtime": self.runtime, "models": self.models,
+                "python": Path(os.environ.get("AKUSTIA_PYTHON", sys.executable)).resolve(),
+                "run": _run, "env": self._base_env(), "report": report, "stop": stop}
+
+    def _frcrn_weights_ready(self) -> bool:
+        assets = self._frcrn_assets()
+        return (_pinned_asset_ready(assets / FRCRN_MODEL.name, FRCRN_MODEL) and
+                all(_pinned_asset_ready(assets / "frcrn_se" / item.name, item) for item in FRCRN_MODULES))
+
+    def _roformer_tool_ready(self, device: str) -> bool:
+        tool = self._roformer_tool(device)
+        if not tool.is_file():
+            return False
+        system = platform.system()
+        if system == "Windows":
+            dependencies = ["ggml.dll", "ggml-base.dll", "ggml-cpu.dll"]
+            if device == "vulkan":
+                dependencies.append("ggml-vulkan.dll")
+        elif system == "Darwin":
+            dependencies = [f"libggml{part}.0.15.1.dylib" for part in ("", "-base", "-cpu", "-blas", "-metal")]
+        else:
+            dependencies = [f"libggml{part}.so.0.15.1" for part in ("", "-base", "-cpu")]
+            if device == "vulkan":
+                dependencies.append("libggml-vulkan.so.0.15.1")
+        return all(tool.with_name(name).is_file() for name in dependencies)
 
     def _seed_model_files(self) -> list[tuple[str, Path, Weight]]:
         root = self.models / "seed-vc"
@@ -466,6 +841,11 @@ class Engines:
         except (OSError, UnicodeError):
             return False
 
+    def _accent_model_files(self) -> list[tuple[str, Path, Weight]]:
+        root = self.models / ACCENT_ENGINE
+        return [(_asset_url(repo, revision, asset.name), root / folder / asset.name, asset)
+                for repo, revision, folder, weights in SEED_ACCENT_ASSETS for asset in weights]
+
     def catalog(self) -> list[dict]:
         statuses = []
         managed_ace = os.name == "nt" and platform.machine().lower() in ("amd64", "x86_64")
@@ -483,14 +863,51 @@ class Engines:
                 can_setup = runtime_ready or managed_ace and not external_ace
                 missing_runtime = ("Install the local ACE-Step runner and compact models." if managed_ace and not external_ace
                                    else "Set AKUSTIA_ACE_BIN to a source-built ACE-Step runtime folder, then open setup again.")
-            elif engine == "demucs":
-                runtime_ready = self._python_ready(engine, device)
-                model_ready = _present(self._demucs_cache() / "hub/checkpoints" / DEMUCS_MODEL, DEMUCS_SIZE)
+            elif engine == SEPARATION_ENGINE:
+                runtime_ready = self._roformer_tool_ready("cpu" if device == "auto" else device)
+                model_ready = _pinned_asset_ready(self._roformer_model(), ROFORMER_MODEL)
+                supported = _roformer_release("cpu") is not None
+                can_setup = supported and (model_ready or _roformer_converter_supported())
+                devices = ["auto", "cpu"] if supported else []
+                if supported and _roformer_release("vulkan"):
+                    devices.append("vulkan")
+                download_gb = 0.0 if model_ready else 0.64
+                size_label = ("Installed model, up to 23 MB for the runner" if model_ready
+                              else "640 MB for the model source plus a first-time conversion runtime")
+                missing_runtime = "Install BS-RoFormer and the ViperX vocal separation model."
+                if not supported:
+                    missing_runtime = "The BS-RoFormer runner is unavailable for this platform."
+                elif not can_setup:
+                    missing_runtime = "For Intel Macs, copy the verified ViperX GGUF from a setup on another computer."
+            elif engine == FRCRN_ENGINE:
+                runtime_ready = self._python_ready(engine, "cpu")
+                model_ready = self._frcrn_weights_ready()
+                can_setup = (_roformer_converter_supported() or _host_frcrn_python() is not None or
+                             bool(os.environ.get(PYTHON_OVERRIDES[engine])))
+                devices = ["cpu"] if can_setup else []
+                download_gb = 0.0 if model_ready else 0.16
+                size_label = "161 MB for the vocal cleaner, plus CPU audio libraries if needed"
+                missing_runtime = ("Install FRCRN to clean vocals before replacement." if can_setup else
+                                   "Use a compatible local PyTorch interpreter for FRCRN setup on Intel Macs.")
+            elif engine in RESTORATION_ENGINES:
+                module = self._restoration_module(engine)
+                runtime_ready = model_ready = module.ready(self.runtime, self.models)
+                can_setup = module.supported()
+                devices = ["cpu"] if can_setup or runtime_ready else []
+                download_gb = 0.0 if model_ready else (.067 if engine == "apollo" else 1.085)
+                size_label = ("67 MB for the model, plus CPU audio libraries if needed" if engine == "apollo" else
+                              "1.1 GB for the model, plus CPU audio libraries if needed")
+                missing_runtime = (f"Install {label} to restore vocals before conversion." if can_setup else
+                                   f"The local {label} setup is unavailable on this system.")
+            elif engine == ACCENT_ENGINE:
+                files = self._accent_model_files()
+                runtime_ready = self._python_ready(engine, device) and (self._seed_dir() / "inference_v2.py").is_file()
+                model_ready = all(_present(path, weight.size) for _, path, weight in files)
                 devices = ["cpu", "cuda"] if _cuda_available() else ["cpu"]
-                download_gb = 0.08
-                size_label = "84 MB plus the first-time PyTorch runtime"
+                download_gb = round(sum(weight.size for _, _, weight in files) / 1_000_000_000, 2)
+                size_label = "2.6 GB plus the first-time PyTorch runtime"
                 can_setup = True
-                missing_runtime = "Install the Demucs runtime and the vocal separation model."
+                missing_runtime = "Install Seed-VC V2 to try Polish accent conversion on short spoken clips."
             else:
                 runtime_ready = self._python_ready(engine, device) and (self._seed_dir() / "inference.py").is_file()
                 model_ready = self._seed_models_ready()
@@ -501,9 +918,9 @@ class Engines:
                 missing_runtime = "Install Seed-VC and its singing conversion models."
             ready = runtime_ready and model_ready and device in devices
             message = f"Ready on {device.upper()}." if ready else missing_runtime
-            if runtime_ready and not model_ready:
+            if runtime_ready and not model_ready and can_setup:
                 message = "Model files are missing. Open setup to download them."
-            if device not in devices:
+            if device not in devices and can_setup:
                 message = f"The selected {device.upper()} device is unavailable. Open setup and choose CPU."
             statuses.append({"id": engine, "label": label, "ready": ready, "message": message,
                              "runtime_ready": runtime_ready, "model_ready": model_ready, "device": device,
@@ -586,11 +1003,13 @@ class Engines:
 
     def _python_env(self, engine: str, device: str) -> dict[str, str]:
         env = self._base_env()
-        env["TORCH_HOME"] = str(self._demucs_cache())
+        env["TORCH_HOME"] = str(self.models / "torch")
         env["HF_HUB_OFFLINE"] = "1"
         env["TRANSFORMERS_OFFLINE"] = "1"
         if engine == "seed-vc":
             env["HF_HUB_CACHE"] = str(self._seed_dir() / "checkpoints/hf_cache")
+        if engine in (ACCENT_ENGINE, FRCRN_ENGINE):
+            env["TORCH_FORCE_WEIGHTS_ONLY_LOAD"] = "1"
         env["OMP_NUM_THREADS"] = str(max(1, min(6, (os.cpu_count() or 2) // 2)))
         if device == "cpu":
             env["CUDA_VISIBLE_DEVICES"] = "-1"
@@ -599,10 +1018,10 @@ class Engines:
     def _prepare_python(self, engine: str, device: str, report: Report, stop: threading.Event) -> Path:
         python = self._python(engine, device)
         env = self._base_env()
-        override = os.environ.get({"demucs": "AKUSTIA_DEMUCS_PYTHON", "seed-vc": "AKUSTIA_SEED_VC_PYTHON"}[engine])
+        override = os.environ.get(PYTHON_OVERRIDES[engine])
         if override and not python.is_file():
             raise RuntimeError(f"The configured {engine} Python interpreter could not be found.")
-        if not override:
+        if not override and not (engine == FRCRN_ENGINE and python == _host_frcrn_python()):
             if not python.is_file():
                 base = os.environ.get("AKUSTIA_PYTHON", sys.executable)
                 _run([base, "-c", "import sys; assert sys.version_info[:2] == (3, 11)"], cwd=self.home,
@@ -612,16 +1031,25 @@ class Engines:
                      label="Private Python environment setup", timeout=300)
             torch_version, vision_version, index = PYTORCH_DISTRIBUTIONS[device]
             report("setup", None, f"Installing the {device.upper()} audio libraries. This can take several minutes.")
-            _run([str(python), "-m", "pip", "install", f"torch=={torch_version}", f"torchaudio=={torch_version}",
-                  f"torchvision=={vision_version}", "--index-url", f"https://download.pytorch.org/whl/{index}"],
+            torch_packages = [f"torch=={torch_version}"]
+            if engine != FRCRN_ENGINE:
+                torch_packages += [f"torchaudio=={torch_version}", f"torchvision=={vision_version}"]
+            if engine != FRCRN_ENGINE or platform.system() != "Darwin":
+                torch_packages += ["--index-url", f"https://download.pytorch.org/whl/{index}"]
+            _run([str(python), "-m", "pip", "install", *torch_packages],
                  cwd=self.home, env=env, stop=stop,
                  label="PyTorch setup")
-            packages = ("demucs==4.0.1", "numpy==1.26.4", "soundfile==0.12.1") if engine == "demucs" else SEED_PACKAGES
+            packages = (("numpy==1.26.4", "scipy==1.13.1", "soundfile==0.12.1")
+                        if engine == FRCRN_ENGINE else SEED_PACKAGES)
+            if engine == ACCENT_ENGINE:
+                packages += SEED_ACCENT_PACKAGES
             report("setup", None, f"Installing the {STAGES[engine].lower()} libraries")
             _run([str(python), "-m", "pip", "install", *packages], cwd=self.home, env=env, stop=stop,
                  label=f"{STAGES[engine]} library setup")
-        imports = ("import demucs.separate, torch, soundfile" if engine == "demucs" else
+        imports = ("import torch, numpy, scipy, soundfile" if engine == FRCRN_ENGINE else
                    "import torch, torchaudio, transformers, librosa, scipy, yaml, dac, munch, soundfile")
+        if engine == ACCENT_ENGINE:
+            imports += "; import hydra, pydub"
         if device == "cuda":
             imports += "; assert torch.cuda.is_available(), 'CUDA is not available'"
         runtime_env = self._python_env(engine, device)
@@ -667,6 +1095,88 @@ class Engines:
                 raise RuntimeError("The Seed-VC source is incomplete. Retry setup.")
             temporary.replace(source)
 
+    def _install_roformer_tool(self, device: str, report: Report, stop: threading.Event) -> None:
+        tool = self._roformer_tool(device)
+        release = _roformer_release(device)
+        if release is None:
+            raise RuntimeError(f"There is no BS-RoFormer {device.upper()} runner for this platform.")
+        if self._roformer_tool_ready(device):
+            return
+        with tempfile.TemporaryDirectory(prefix="roformer-runner-", dir=self.runtime) as temporary:
+            scratch = Path(temporary)
+            archive = scratch / release.name
+            url = f"https://github.com/{ROFORMER_REPO}/releases/download/{ROFORMER_VERSION}/{release.name}"
+            _download(url, archive, release, report, stop, f"the BS-RoFormer {device.upper()} runner")
+            binaries = scratch / "bin"
+            binaries.mkdir()
+            _extract_roformer(archive, binaries, tool.name, stop)
+            _check_cancel(stop)
+            tool.parent.mkdir(parents=True, exist_ok=True)
+            for path in sorted(binaries.iterdir(), key=lambda file: file.name == tool.name):
+                path.replace(tool.parent / path.name)
+
+    def _prepare_roformer_model(self, report: Report, stop: threading.Event) -> None:
+        model = self._roformer_model()
+        if _pinned_asset_ready(model, ROFORMER_MODEL):
+            return
+        model.parent.mkdir(parents=True, exist_ok=True)
+        if shutil.disk_usage(model.parent).free < 3 * 1024**3:
+            raise RuntimeError("Free at least 3 GB of disk space to prepare BS-RoFormer.")
+        with tempfile.TemporaryDirectory(prefix="roformer-model-", dir=model.parent) as temporary:
+            scratch = Path(temporary)
+            checkpoint_url = "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/"
+            converter_url = f"https://raw.githubusercontent.com/{ROFORMER_REPO}/{ROFORMER_REVISION}/scripts/"
+            config_url = ("https://raw.githubusercontent.com/ZFTurbo/Music-Source-Separation-Training/"
+                          f"{ROFORMER_CONFIG_REVISION}/configs/viperx/")
+            for base, weight in ((checkpoint_url, ROFORMER_CHECKPOINT), (converter_url, ROFORMER_CONVERTER),
+                                 (config_url, ROFORMER_CONFIG)):
+                _download(base + weight.name, scratch / weight.name, weight, report, stop, weight.name)
+            env = self._base_env()
+            env.update(CUDA_VISIBLE_DEVICES="-1", TORCH_FORCE_WEIGHTS_ONLY_LOAD="1", OMP_NUM_THREADS="2")
+            python = scratch / ("converter/Scripts/python.exe" if os.name == "nt" else "converter/bin/python")
+            base = os.environ.get("AKUSTIA_PYTHON", sys.executable)
+            report("setup", None, "Installing private BS-RoFormer conversion tools.")
+            _run([base, "-m", "venv", str(scratch / "converter")], cwd=scratch, env=env, stop=stop,
+                 label="BS-RoFormer Python environment", timeout=300)
+            torch = ["torch==2.8.0"]
+            if platform.system() != "Darwin":
+                torch += ["--index-url", "https://download.pytorch.org/whl/cpu"]
+            _run([str(python), "-m", "pip", "install", *torch], cwd=scratch, env=env, stop=stop,
+                 label="BS-RoFormer CPU conversion libraries")
+            _run([str(python), "-m", "pip", "install", "numpy==1.26.4", "scipy==1.13.1",
+                  "gguf==0.19.0", "librosa==0.10.2", "einops==0.8.2", "PyYAML==6.0.2"],
+                 cwd=scratch, env=env, stop=stop, label="BS-RoFormer GGUF conversion libraries")
+            report("setup", None, "Preparing the ViperX FP16 model locally.")
+            converted = scratch / ROFORMER_MODEL.name
+            _run([str(python), str(scratch / ROFORMER_CONVERTER.name), "--ckpt", str(scratch / ROFORMER_CHECKPOINT.name),
+                  "--config", str(scratch / ROFORMER_CONFIG.name), "--out", str(converted), "--dtype", "fp16", "--arch", "bs"],
+                 cwd=scratch, env=env, stop=stop, label="ViperX FP16 model conversion")
+            if not _pinned_asset_ready(converted, ROFORMER_MODEL):
+                raise RuntimeError("The converted BS-RoFormer model did not match the verified ViperX checkpoint.")
+            _check_cancel(stop)
+            converted.replace(model)
+
+    def _install_roformer(self, device: str, report: Report, stop: threading.Event) -> None:
+        if not _roformer_converter_supported() and not _pinned_asset_ready(self._roformer_model(), ROFORMER_MODEL):
+            raise RuntimeError("For Intel Macs, copy the verified ViperX GGUF from a setup on another computer.")
+        self._install_roformer_tool("cpu" if device == "auto" else device, report, stop)
+        if device == "auto" and _roformer_release("vulkan"):
+            try:
+                self._install_roformer_tool("vulkan", report, stop)
+            except RuntimeError:
+                report("setup", None, "The Vulkan runner could not be installed. BS-RoFormer will use CPU.")
+        self._prepare_roformer_model(report, stop)
+
+    def _install_frcrn(self, report: Report, stop: threading.Event) -> None:
+        self._prepare_python(FRCRN_ENGINE, "cpu", report, stop)
+        assets = self._frcrn_assets()
+        for item in FRCRN_MODULES:
+            _download(FRCRN_SOURCE + item.name, assets / "frcrn_se" / item.name, item, report, stop,
+                      "the verified ClearVoice FRCRN source")
+        model_url = _asset_url(FRCRN_REPOSITORY, FRCRN_REVISION, FRCRN_MODEL.name)
+        _download(model_url, assets / FRCRN_MODEL.name, FRCRN_MODEL, report, stop,
+                  "the 16 kHz FRCRN vocal cleanup model")
+
     def setup(self, engine: str, device: str, report: Report, stop: threading.Event) -> None:
         engine = {"ace": "ace-step", "ace_step": "ace-step", "seed_vc": "seed-vc"}.get(engine, engine)
         if engine not in STAGES:
@@ -678,14 +1188,23 @@ class Engines:
         _check_cancel(stop)
         if engine == "ace-step":
             self._install_ace(device, report, stop)
+        elif engine == SEPARATION_ENGINE:
+            self._install_roformer(device, report, stop)
+        elif engine == FRCRN_ENGINE:
+            self._install_frcrn(report, stop)
+        elif engine in RESTORATION_ENGINES:
+            module = self._restoration_module(engine)
+            module.install(**self._restoration_options(stop, report))
         else:
-            if engine == "seed-vc":
-                self._prepare_seed_source(report, stop)
+            self._prepare_seed_source(report, stop)
+            if engine == ACCENT_ENGINE and not (self._seed_dir() / "inference_v2.py").is_file():
+                raise RuntimeError("The configured Seed-VC folder lacks V2. Restore the pinned source and retry setup.")
             self._prepare_python(engine, device, report, stop)
-            if engine == "demucs":
-                path = self._demucs_cache() / "hub/checkpoints" / DEMUCS_MODEL
-                _download(DEMUCS_URL, path, Weight(DEMUCS_MODEL, DEMUCS_SIZE, DEMUCS_SHA), report, stop,
-                          "the vocal separation model")
+            if engine == ACCENT_ENGINE:
+                assets = self._accent_model_files()
+                for index, (url, path, weight) in enumerate(assets, start=1):
+                    _download(url, path, weight, report, stop,
+                              f"Polish accent model files ({index} of {len(assets)})")
             else:
                 labels = {SEED_CHECKPOINT: "the singing conversion model", SEED_CONFIG: "the singing model configuration",
                           "rmvpe.pt": "the pitch tracker", "campplus_cn_common.bin": "the voice reference encoder",
@@ -780,26 +1299,121 @@ class Engines:
             _checked_music(active.with_name(active.stem + "0.wav"), stop).replace(target)
 
     def separate(self, source: Path, directory: Path, report: Report, stop: threading.Event) -> tuple[Path, Path]:
-        engine = "demucs"
-        device = self._device(engine)
-        self._require(engine, device)
+        import soundfile as sf
+
+        device = self._device(SEPARATION_ENGINE)
+        self._require(SEPARATION_ENGINE, device)
         directory = directory.resolve()
         directory.mkdir(parents=True, exist_ok=True)
-        report("separation", 0, "Separating the singing from the backing track")
+        with tempfile.TemporaryDirectory(prefix="roformer-", dir=directory) as temporary:
+            work = Path(temporary)
+            input_path = work / "model-input.wav"
+            native_path = work / "model-vocals.wav"
+            backing = work / "backing.wav"
+            with sf.SoundFile(source) as mix:
+                if (mix.samplerate, mix.channels) != (48000, 2) or mix.frames <= 0:
+                    raise RuntimeError("BS-RoFormer needs a valid 48 kHz stereo mix.")
+                source_frames = mix.frames
+                report("separation", 0, "Preparing the mix for BS-RoFormer.")
+                with sf.SoundFile(input_path, "w", 44100, 2, subtype="FLOAT") as model_input:
+                    for block in _resample_blocks(mix, 44100, stop):
+                        model_input.write(block)
+                    native_frames = model_input.frames
+
+            preferred = "vulkan" if self._roformer_tool_ready("vulkan") else "cpu"
+            if device == "auto" and preferred == "vulkan":
+                try:
+                    self._run_roformer("vulkan", input_path, native_path, report, stop)
+                except RuntimeError:
+                    _check_cancel(stop)
+                    native_path.unlink(missing_ok=True)
+                    report("separation", None, "Vulkan is unavailable. Retrying BS-RoFormer on CPU.")
+                    self._run_roformer("cpu", input_path, native_path, report, stop)
+            else:
+                self._run_roformer(preferred if device == "auto" else device, input_path, native_path, report, stop)
+
+            with sf.SoundFile(_checked_wav(native_path)) as vocal, sf.SoundFile(source) as mix:
+                if (vocal.samplerate, vocal.channels, vocal.frames) != (44100, 2, native_frames):
+                    raise RuntimeError("BS-RoFormer returned a stem with unexpected timing or audio format.")
+                with sf.SoundFile(backing, "w", 48000, 2, subtype="FLOAT") as track:
+                    for block in _resample_blocks(vocal, 48000, stop):
+                        original = mix.read(len(block), dtype="float32", always_2d=True)
+                        track.write(original - block[:len(original)])
+                    if track.frames != source_frames:
+                        raise RuntimeError("The backing track did not match the source length.")
+
+            _check_cancel(stop)
+            vocal_out, backing_out = directory / "vocals.wav", directory / "no_vocals.wav"
+            native_path.replace(vocal_out)
+            backing.replace(backing_out)
+        report("separation", 100, "The vocal and backing stems are ready.")
+        return vocal_out, backing_out
+
+    def _run_roformer(self, device: str, source: Path, target: Path, report: Report, stop: threading.Event) -> None:
+        tool = self._roformer_tool(device)
+        env = self._base_env()
+        env.pop("BSR_FORCE_CPU", None)
+        if device == "cpu":
+            env["BSR_FORCE_CPU"] = "1"
+        else:
+            env["GGML_VK_DISABLE_COOPMAT2"] = "1"
+        env["OMP_NUM_THREADS"] = str(max(1, min(6, (os.cpu_count() or 2) // 2)))
+        if os.name != "nt":
+            library_path = "DYLD_LIBRARY_PATH" if platform.system() == "Darwin" else "LD_LIBRARY_PATH"
+            env[library_path] = str(tool.parent) + os.pathsep + env.get(library_path, "")
 
         def observe(line: str) -> None:
-            matched = re.match(r"\s*(\d{1,3})%\|", line)
+            if device == "vulkan" and line.startswith("Using backend: ") and "vulkan" not in line.casefold():
+                raise RuntimeError("BS-RoFormer could not select a Vulkan device.")
+            matched = re.search(r"\]\s*(\d{1,3})\s*%", line)
             if matched:
-                report("separation", min(99, int(matched[1])), "Separating the singing from the backing track")
+                report("separation", min(99, int(matched[1])), "Separating vocals with BS-RoFormer.")
 
-        invocation = ["-c", DEMUCS_CPU_ENTRY] if device == "cpu" else ["-m", "demucs"]
-        _run([str(self._python(engine, device)), *invocation, "--name", "htdemucs", "--two-stems", "vocals",
-              "--device", device, "--shifts", "0", "--jobs", "0", "-o", str(directory), str(source.resolve())],
-             cwd=self.home, env=self._python_env(engine, device), stop=stop, label="Demucs vocal separation", observe=observe)
-        stems = directory / "htdemucs" / source.stem
-        return _checked_wav(stems / "vocals.wav"), _checked_wav(stems / "no_vocals.wav")
+        # ASCII filenames avoid passing the user's profile name through the native CLI's argv.
+        model = os.path.relpath(self._roformer_model(), source.parent)
+        _run([str(tool), model, source.name, target.name, "--chunk-size", "352800", "--overlap", "2"],
+             cwd=source.parent, env=env, stop=stop, label=f"BS-RoFormer {device.upper()} vocal separation", observe=observe)
+
+    def clean_vocal(self, source: Path, target: Path, report: Report, stop: threading.Event) -> None:
+        self._require(FRCRN_ENGINE, "cpu")
+        with wave.open(str(source), "rb") as guide:
+            if (guide.getframerate(), guide.getnchannels(), guide.getsampwidth()) != (48000, 2, 2):
+                raise RuntimeError("Prepare the vocal as a stereo 48 kHz PCM WAV before FRCRN cleanup.")
+            frames = guide.getnframes()
+
+        def observe(line: str) -> None:
+            match = re.fullmatch(r"FRCRN_WINDOW (\d+) ([1-9]\d*)", line.strip())
+            if match:
+                number, total = map(int, match.groups())
+                report("cleanup", min(99, number * 100 // total), f"Cleaning vocals with FRCRN ({number} of {total})")
+            elif line.strip() == "FRCRN_HEADROOM":
+                report("cleanup", 99, "Preserving headroom in the cleaned vocal")
+
+        target = target.resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        report("cleanup", 0, "Loading FRCRN vocal cleanup")
+        with tempfile.TemporaryDirectory(prefix="frcrn-", dir=target.parent) as scratch:
+            cleaned = Path(scratch) / "cleaned.wav"
+            _run([str(self._python(FRCRN_ENGINE, "cpu")), "-B", str(Path(__file__).resolve()), "--frcrn-worker",
+                  str(self._frcrn_assets()), str(source.resolve()), str(cleaned)],
+                 cwd=Path(scratch), env=self._python_env(FRCRN_ENGINE, "cpu"), stop=stop,
+                 label="FRCRN vocal cleanup", observe=observe)
+            with wave.open(str(_checked_wav(cleaned)), "rb") as audio:
+                if (audio.getframerate(), audio.getnchannels(), audio.getsampwidth(), audio.getnframes()) != (48000, 2, 2, frames):
+                    raise RuntimeError("FRCRN did not preserve the original vocal timing.")
+            _check_cancel(stop)
+            cleaned.replace(target)
+        report("cleanup", 100, "Cleaned vocal is ready")
+
+    def restore_vocal(self, engine: str, source: Path, target: Path, report: Report, stop: threading.Event) -> None:
+        module = self._restoration_module(engine)
+        self._require(engine, "cpu")
+        module.restore(source, target, **self._restoration_options(stop, report))
 
     def convert(self, source: Path, reference: Path, target: Path, spec: dict, report: Report, stop: threading.Event) -> None:
+        if spec.get("accent_conversion") is True:
+            self._convert_accent(source, reference, target, spec, report, stop)
+            return
         engine = "seed-vc"
         requested_device = spec.get("device")
         device = self._device(engine, requested_device if requested_device in ("cpu", "cuda") else None)
@@ -845,3 +1459,53 @@ class Engines:
                  cwd=self._seed_dir(), env=self._python_env(engine, device), stop=stop,
                  label="Converted audio check", timeout=120)
             expected.replace(target)
+
+    def _convert_accent(self, source: Path, reference: Path, target: Path, spec: dict,
+                        report: Report, stop: threading.Event) -> None:
+        device_request = spec.get("device")
+        device = self._device(ACCENT_ENGINE, device_request if device_request in ("cpu", "cuda") else None)
+        self._require(ACCENT_ENGINE, device)
+        if not self.ffmpeg:
+            raise RuntimeError("Set up FFmpeg in Mymio before using Polish accent conversion.")
+        target = target.resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        python = str(self._python(ACCENT_ENGINE, device))
+        env = self._python_env(ACCENT_ENGINE, device)
+        models = self.models / ACCENT_ENGINE
+        report("conversion", None, "Loading Seed-VC V2 accent and speech models")
+
+        def observe(line: str) -> None:
+            if line.startswith("Applying the Polish reference accent"):
+                report("conversion", None, line.strip())
+            match = re.search(r"\|\s*(\d{1,2})/25\s*\[", line)
+            if match:
+                report("conversion", None, f"Rendering the accent-adjusted audio ({match[1]} of 25 steps)")
+
+        with tempfile.TemporaryDirectory(prefix="voice-accent-", dir=target.parent) as scratch:
+            directory = Path(scratch)
+            raw = directory / "accent.wav"
+            _run([python, "-c", SEED_ACCENT_ENTRY, str(models), str(source.resolve()), str(reference.resolve()),
+                  str(raw), device, str(spec.get("seed") or 0)], cwd=self._seed_dir(), env=env, stop=stop,
+                 label="Seed-VC V2 Polish accent conversion", observe=observe)
+            with wave.open(str(source), "rb") as guide, wave.open(str(_checked_wav(raw)), "rb") as converted:
+                frames, rate = guide.getnframes(), guide.getframerate()
+                ratio = (converted.getnframes() / converted.getframerate()) / (frames / rate)
+            if not .75 <= ratio <= 1.25:
+                raise RuntimeError("The accent model changed the clip's length too much. Try a shorter spoken phrase "
+                                   "with less silence and a clear Polish recording.")
+            report("conversion", None, "Checking the accent-adjusted audio and matching the clip length")
+            aligned = directory / "aligned.wav"
+            _run([self.ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-i", str(raw),
+                  "-af", f"atempo={ratio:.8f},aresample={rate},apad,atrim=end_sample={frames}",
+                  "-c:a", "pcm_s16le", str(aligned)], cwd=directory, env=env, stop=stop,
+                 label="Polish accent timing alignment", timeout=120)
+            _run([python, "-c", SEED_AUDIO_VALIDATION, str(_checked_wav(aligned))], cwd=directory,
+                 env=env, stop=stop, label="Converted audio check", timeout=120)
+            _check_cancel(stop)
+            aligned.replace(target)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 5 or sys.argv[1] != "--frcrn-worker":
+        raise SystemExit("Use the Akustia setup and vocal replacement tools.")
+    _frcrn_worker(*(Path(argument) for argument in sys.argv[2:]))

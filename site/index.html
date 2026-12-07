@@ -47,6 +47,7 @@
           <header class="composer-header">
             <h2 id="workflow-heading" data-i18n="musicHeading">Create a track</h2>
             <p id="workflow-description" data-i18n="musicDescription">Describe the sound you want and choose an instrumental or a song.</p>
+            <button id="open-workflow-guide" class="text-button" type="button" data-i18n="guide.title">Workflow guide</button>
           </header>
           <form id="render-form" novalidate>
             <fieldset id="music-choice" class="compact">
@@ -84,7 +85,7 @@
                   </select>
                 </label>
                 <label><span id="reference-label" data-i18n="referenceTake">Reference take</span>
-                  <select id="reference" aria-labelledby="reference-label" disabled>
+                  <select id="reference" aria-labelledby="reference-label" aria-describedby="profile-help" disabled>
                     <option value="" data-i18n="chooseReference">Choose a reference</option>
                   </select>
                 </label>
@@ -126,6 +127,60 @@
               </select>
               <span id="vocal-language-help" class="input-note" data-i18n="vocalLanguageHelp">Applies to generated lyrics and the sung performance.</span>
             </label>
+            <div id="accent-option" hidden>
+              <label class="confirmation">
+                <input id="accent-conversion" type="checkbox" aria-describedby="accent-help accent-requirement accent-limit">
+                <span data-i18n="accentOption">Use Polish accent conversion</span>
+              </label>
+              <p id="accent-help" class="input-note" data-i18n="accentHelp">Uses Seed-VC V2 for speech and spoken rap. Choose standard vocal replacement for singing.</p>
+              <p id="accent-requirement" class="input-note" data-i18n="accentReference" hidden>Choose a reference take marked as Polish in My Voices.</p>
+              <p id="accent-limit" class="input-note" hidden></p>
+            </div>
+            <label id="vocal-restoration-field" class="restoration-field" hidden>
+              <span data-i18n="restoration.label">Vocal restoration</span>
+              <select id="vocal-restoration" aria-describedby="vocal-restoration-help">
+                <option value="apollo" data-i18n="restoration.apollo">Apollo · Fast</option>
+                <option value="storm" data-i18n="restoration.storm">StoRM · Slow</option>
+              </select>
+              <span id="vocal-restoration-help" class="input-note" aria-live="polite"></span>
+            </label>
+            <details id="vocal-processing" class="advanced" hidden>
+              <summary data-i18n="vocalProcessing.label">Vocal level before conversion</summary>
+              <div class="vocal-processing-stages">
+                <div class="vocal-processing-stage">
+                  <label class="confirmation">
+                    <input id="vocal-auto-gain" type="checkbox" aria-describedby="vocal-auto-gain-help">
+                    <span data-i18n="vocalProcessing.autoGain">Auto-gain</span>
+                  </label>
+                  <p id="vocal-auto-gain-help" class="input-note" data-i18n="vocalProcessing.autoGainHelp">Sets the overall loudness of the restored vocal.</p>
+                  <label id="vocal-auto-gain-settings" hidden><span data-i18n="vocalProcessing.loudness">Target loudness</span>
+                    <span class="unit-input"><input id="vocal-auto-gain-lufs" type="number" min="-36" max="-12" step="any" value="-18"><span>LUFS</span></span>
+                  </label>
+                </div>
+                <div class="vocal-processing-stage">
+                  <label class="confirmation">
+                    <input id="vocal-gain-rider" type="checkbox" aria-describedby="vocal-gain-rider-help">
+                    <span data-i18n="vocalProcessing.rider">Vocal rider</span>
+                  </label>
+                  <p id="vocal-gain-rider-help" class="input-note" data-i18n="vocalProcessing.riderHelp">Raises quiet phrases and lowers loud ones. Leave the target blank to match the track.</p>
+                  <div id="vocal-gain-rider-settings" class="field-grid" hidden>
+                    <label><span data-i18n="vocalProcessing.riderTarget">Target phrase level</span>
+                      <span class="unit-input"><input id="vocal-rider-target-dbfs" type="number" min="-45" max="-9" step="any" placeholder="Automatic" data-i18n-placeholder="automatic"><span>dBFS</span></span>
+                    </label>
+                    <label><span data-i18n="vocalProcessing.riderRange">Maximum adjustment</span>
+                      <span class="unit-input"><input id="vocal-rider-range-db" type="number" min="3" max="6" step="any" value="4"><span>dB</span></span>
+                    </label>
+                  </div>
+                </div>
+                <div class="vocal-processing-stage">
+                  <label class="confirmation">
+                    <input id="vocal-dynamics" type="checkbox" aria-describedby="vocal-dynamics-help" checked>
+                    <span data-i18n="vocalProcessing.dynamics">Pre-swap dynamics</span>
+                  </label>
+                  <p id="vocal-dynamics-help" class="input-note" data-i18n="vocalProcessing.dynamicsHelp">Uses compression, de-essing and a limiter to tame peaks and sharp consonants.</p>
+                </div>
+              </div>
+            </details>
             <div id="duration-field" class="duration-field">
               <label><span data-i18n="length">Length</span>
                 <span class="unit-input"><input id="duration" type="number" min="10" max="180" step="1" value="30"><span data-i18n="secondsShort">sec</span></span>
@@ -155,7 +210,7 @@
 
             <div class="requirements" id="requirements" hidden>
               <p id="requirement-message"></p>
-              <button type="button" class="text-button setup-link" data-i18n="openModelSetup">Open model setup ↗</button>
+              <button type="button" class="text-button setup-link" data-setup-current data-i18n="setup.continue">Check required models</button>
             </div>
 
             <p id="form-status" class="form-status" role="status" aria-live="polite" hidden></p>
@@ -171,6 +226,7 @@
           <h2 id="renders-heading" data-i18n="renders">Renders</h2>
           <button id="refresh" class="text-button" type="button" data-i18n="refresh">Refresh</button>
         </div>
+        <button id="open-quick-video" class="button" type="button" data-i18n="video.title" hidden>Quick Video</button>
         <div id="queue-status" class="queue-status" role="status" hidden></div>
         <p id="empty-jobs" class="empty-jobs" data-i18n="emptyJobs">Finished audio and active jobs appear here.</p>
         <div id="jobs" class="jobs"></div>
@@ -178,17 +234,112 @@
     </div>
   </main>
 
+  <dialog id="quick-video-dialog" aria-labelledby="quick-video-title">
+    <div class="dialog-inner">
+      <header class="dialog-header">
+        <div><h2 id="quick-video-title" data-i18n="video.title">Quick Video</h2>
+          <p data-i18n="video.intro">Turn a track and a few stills into a 1080p MP4.</p></div>
+        <button class="text-button" type="button" id="close-quick-video" data-i18n="video.close">Close</button>
+      </header>
+      <form id="quick-video-form">
+        <p id="video-source-label" class="input-note" hidden></p>
+        <label id="video-file-field"><span data-i18n="video.audio">Audio (MP3 or WAV)</span>
+          <input id="video-audio" type="file" accept=".mp3,.wav,audio/mpeg,audio/wav">
+        </label>
+        <label><span data-i18n="video.images">Images (up to 12)</span>
+          <input id="video-images" type="file" accept="image/png,image/jpeg,image/webp" multiple>
+        </label>
+        <ol id="video-image-order" class="video-image-order" hidden></ol>
+        <div class="field-grid">
+          <label><span data-i18n="video.layout">Layout</span>
+            <select id="video-mode">
+              <option value="cards" data-i18n="video.cards">Mymio splash cards</option>
+              <option value="artwork" data-i18n="video.artwork">Artwork with a small Mymio label</option>
+            </select>
+          </label>
+          <label id="video-position-field" hidden><span data-i18n="video.position">Label position</span>
+            <select id="video-position">
+              <option value="bottom-left" data-i18n="video.bottomLeft">Bottom left</option>
+              <option value="bottom-right" data-i18n="video.bottomRight">Bottom right</option>
+              <option value="top-left" data-i18n="video.topLeft">Top left</option>
+              <option value="top-right" data-i18n="video.topRight">Top right</option>
+            </select>
+          </label>
+          <label id="video-transition-field" hidden><span data-i18n="video.transition">Between images</span>
+            <select id="video-transition">
+              <option value="cut" data-i18n="video.cut">Cut</option>
+              <option value="dissolve" data-i18n="video.dissolve">Dissolve</option>
+              <option value="wipe" data-i18n="video.wipe">Wipe</option>
+              <option value="slide" data-i18n="video.slide">Slide</option>
+              <option value="iris" data-i18n="video.iris">Iris reveal</option>
+            </select>
+          </label>
+        </div>
+        <p id="video-cards-note" class="input-note" data-i18n="video.rule">Four cards at the start and the support card again at the end. Each holds for up to 5 seconds or 10% of the track, whichever is shorter.</p>
+        <figure id="video-preview" class="video-preview" hidden>
+          <img id="video-preview-image" alt="" class="video-preview-image">
+          <img id="video-preview-label" alt="Created in Mymio with Akustia. getmymio.github.io" src="./quick-video/brand-label.png">
+        </figure>
+        <p id="video-status" class="form-status" role="status" hidden></p>
+        <div class="form-actions"><button class="button primary" type="submit" data-i18n="video.export">Create MP4</button></div>
+      </form>
+    </div>
+  </dialog>
+
   <dialog id="setup" aria-labelledby="setup-title">
     <div class="dialog-inner">
       <header class="dialog-header">
         <div>
           <h2 id="setup-title" data-i18n="modelSetup">Model setup</h2>
-          <p data-i18n="modelSetupDescription">Each model is installed separately on this computer.</p>
+          <p data-i18n="setup.intro">Choose what you want to make, then install the models it needs.</p>
         </div>
         <form method="dialog"><button class="button secondary" type="submit" data-i18n="close">Close</button></form>
       </header>
-      <div id="setup-status" class="form-status" role="status" aria-live="polite" hidden></div>
-      <div id="setup-engines" class="engines"></div>
+      <div id="setup-choose">
+        <label for="setup-task" data-i18n="setup.choose">Choose a task</label>
+        <select id="setup-task" aria-describedby="setup-task-note"></select>
+        <p id="setup-task-note" class="input-note setup-task-note"></p>
+        <div class="setup-actions">
+          <button id="setup-next" class="button primary" type="button" data-i18n="setup.continue">Check required models</button>
+          <button id="setup-all" class="button secondary" type="button" data-i18n="setup.all">All models</button>
+        </div>
+      </div>
+      <div id="setup-models" hidden>
+        <h3 id="setup-model-title" tabindex="-1"></h3>
+        <label id="setup-restoration-field" class="restoration-field" hidden>
+          <span data-i18n="restoration.label">Vocal restoration</span>
+          <select id="setup-restoration" aria-describedby="setup-restoration-help">
+            <option value="apollo" data-i18n="restoration.apollo">Apollo · Fast</option>
+            <option value="storm" data-i18n="restoration.storm">StoRM · Slow</option>
+          </select>
+          <span id="setup-restoration-help" class="input-note" aria-live="polite"></span>
+        </label>
+        <div id="setup-ready" class="form-status" role="status" data-i18n="setup.ready" hidden>The required models are ready. Close setup to continue in the workspace.</div>
+        <div id="setup-status" class="form-status" role="status" aria-live="polite" hidden></div>
+        <div id="setup-engines" class="engines"></div>
+        <div class="setup-actions">
+          <button id="setup-back" class="button secondary" type="button" data-i18n="setup.back">Back to tasks</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="workflow-guide" aria-labelledby="workflow-guide-title">
+    <div class="dialog-inner">
+      <header class="dialog-header">
+        <div>
+          <h2 id="workflow-guide-title" data-i18n="guide.title">Workflow guide</h2>
+          <p id="guide-task-name"></p>
+        </div>
+        <form method="dialog"><button class="button secondary" type="submit" data-i18n="close">Close</button></form>
+      </header>
+      <ol class="workflow-guide-steps">
+        <li><h3 data-i18n="guide.input">What you provide</h3><p id="guide-input"></p></li>
+        <li><h3 data-i18n="guide.process">What Akustia does</h3><p id="guide-process"></p><p id="guide-restoration" hidden></p></li>
+        <li><h3 data-i18n="guide.output">What you get</h3><p id="guide-output"></p></li>
+      </ol>
+      <div class="setup-actions">
+        <button id="guide-setup" class="button secondary" type="button" data-i18n="setup.continue">Check required models</button>
+      </div>
     </div>
   </dialog>
 </body>

@@ -169,6 +169,47 @@ class AdapterTests(unittest.TestCase):
                 self.engines.convert(self.home / "guide.wav", self.home / "take.wav", target, {}, self.report, self.stop)
             self.assertFalse(target.exists())
 
+    def test_polish_accent_uses_only_v2_and_aligns_before_publication(self):
+        self.engines.ffmpeg = "ffmpeg"
+        guide, reference, target = (self.home / name for name in ("guide.wav", "ref.wav", "output.wav"))
+        music_fixture(guide)
+        music_fixture(reference)
+
+        def process(command, **options):
+            if command[1:3] == ["-c", adapters.SEED_ACCENT_ENTRY]:
+                self.assertEqual(options["env"]["HF_HUB_OFFLINE"], "1")
+                self.assertEqual(options["env"]["TORCH_FORCE_WEIGHTS_ONLY_LOAD"], "1")
+                self.assertEqual(command[3], str(self.home / "models/seed-vc-accent"))
+                self.assertEqual(command[-2:], ["cpu", "42"])
+                music_fixture(Path(command[-3]))
+            elif command[0] == "ffmpeg":
+                self.assertIn("atempo=1.00000000,aresample=48000,apad,atrim=end_sample=65536", command)
+                music_fixture(Path(command[-1]))
+            else:
+                self.assertEqual(command[1:3], ["-c", adapters.SEED_AUDIO_VALIDATION])
+                self.assertFalse(target.exists())
+
+        with patch.object(self.engines, "_require") as require, patch.object(adapters, "_run", side_effect=process):
+            self.engines.convert(guide, reference, target, {"accent_conversion": True, "seed": 42},
+                                 self.report, self.stop)
+            require.assert_called_once_with("seed-vc-accent", "cpu")
+        self.assertTrue(target.is_file())
+
+    def test_polish_accent_rejects_large_word_timing_changes_without_export(self):
+        self.engines.ffmpeg = "ffmpeg"
+        guide, reference, target = (self.home / name for name in ("guide.wav", "ref.wav", "output.wav"))
+        music_fixture(guide)
+        music_fixture(reference)
+
+        def shortened(command, **_options):
+            self.assertEqual(command[1:3], ["-c", adapters.SEED_ACCENT_ENTRY])
+            silence(Path(command[-3]))
+
+        with patch.object(self.engines, "_require"), patch.object(adapters, "_run", side_effect=shortened):
+            with self.assertRaisesRegex(RuntimeError, "changed the clip's length too much"):
+                self.engines.convert(guide, reference, target, {"accent_conversion": True}, self.report, self.stop)
+        self.assertFalse(target.exists())
+
     @unittest.skipUnless(importlib.util.find_spec("numpy") and importlib.util.find_spec("soundfile"),
                          "requires the Seed-VC audio validation libraries")
     def test_conversion_guard_rejects_finite_silent_and_clipped_audio(self):
@@ -186,18 +227,79 @@ class AdapterTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "silent or severely distorted"):
                     adapters._run(command, **options)
 
-    def test_cpu_demucs_uses_the_scoped_checkpoint_launcher(self):
-        with patch.object(self.engines, "_require"), patch.object(adapters, "_run") as process:
-            def demucs(command, **_kwargs):
-                self.assertEqual(command[1:3], ["-c", adapters.DEMUCS_CPU_ENTRY])
-                out = Path(command[command.index("-o") + 1]) / "htdemucs" / "guide"
-                out.mkdir(parents=True)
-                silence(out / "vocals.wav")
-                silence(out / "no_vocals.wav")
+    def test_roformer_uses_winning_window_and_aligned_complement(self):
+        import numpy as np
+        from scipy.signal import resample_poly
+        import soundfile as sf
 
-            process.side_effect = demucs
-            stems = self.engines.separate(self.home / "guide.wav", self.home / "stems", self.report, self.stop)
-            self.assertEqual([path.name for path in stems], ["vocals.wav", "no_vocals.wav"])
+        source = self.home / "guide.wav"
+        mix = np.random.default_rng(12).uniform(-.3, .3, (48000 * 8 + 232, 2)).astype("float32")
+        sf.write(source, mix, 48000, subtype="FLOAT")
+        attempts = []
+
+        def separate(command, *, cwd, env, **_kwargs):
+            self.assertEqual(command[-4:], ["--chunk-size", "352800", "--overlap", "2"])
+            self.assertEqual((cwd / command[1]).resolve(), self.engines._roformer_model())
+            device = Path(command[0]).parent.name
+            attempts.append(device)
+            if device == "vulkan":
+                raise RuntimeError("Fixture GPU driver error")
+            self.assertEqual(env["BSR_FORCE_CPU"], "1")
+            audio, rate = sf.read(cwd / command[2], dtype="float32")
+            self.assertEqual(rate, 44100)
+            self.assertTrue(np.allclose(audio, resample_poly(mix, 147, 160, axis=0), atol=1e-7, rtol=0))
+            sf.write(cwd / command[3], audio * .5, rate, subtype="FLOAT")
+
+        with (patch.object(self.engines, "_require"), patch.object(self.engines, "_roformer_tool_ready", return_value=True),
+              patch.object(adapters, "_run", side_effect=separate)):
+            vocal, backing = self.engines.separate(source, self.home / "stems", self.report, self.stop)
+        self.assertEqual(attempts, ["vulkan", "cpu"])
+        vocals, rate = sf.read(vocal, dtype="float32")
+        self.assertEqual(rate, 44100)
+        accompaniment, rate = sf.read(backing, dtype="float32")
+        self.assertEqual((rate, len(accompaniment)), (48000, len(mix)))
+        reconstruction = accompaniment + resample_poly(vocals, 160, 147, axis=0)[:len(mix)]
+        self.assertTrue(np.allclose(reconstruction, mix, atol=1e-7, rtol=0))
+
+    def test_frcrn_windows_keep_stereo_samples_on_the_timeline(self):
+        import numpy as np
+
+        original = np.random.default_rng(22).uniform(-.25, .25, (16000 * 13 + 1, 2)).astype("float32")
+        windows = []
+        clean = adapters._frcrn_windows(original, lambda samples: samples * .25,
+                                        lambda index, total: windows.append((index, total)))
+        self.assertEqual(windows, [(1, 3), (2, 3), (3, 3)])
+        np.testing.assert_allclose(clean, original * .25, atol=1e-8, rtol=0)
+
+    def test_frcrn_validates_the_stem_before_publishing_the_worker_output(self):
+        source = self.home / "vocal.wav"
+        target = self.home / "prepared.wav"
+        music_fixture(source)
+        progress = []
+
+        def worker(command, *, env, observe, **_kwargs):
+            self.assertEqual(command[-4:-3], ["--frcrn-worker"])
+            self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "-1")
+            self.assertEqual(env["TORCH_FORCE_WEIGHTS_ONLY_LOAD"], "1")
+            observe("FRCRN_WINDOW 1 2")
+            Path(command[-1]).write_bytes(source.read_bytes())
+
+        with (patch.object(self.engines, "_require") as require,
+              patch.object(adapters, "_run", side_effect=worker)):
+            self.engines.clean_vocal(source, target, lambda *update: progress.append(update), self.stop)
+        require.assert_called_once_with(adapters.FRCRN_ENGINE, "cpu")
+        self.assertEqual(source.read_bytes(), target.read_bytes())
+        self.assertEqual([(stage, value) for stage, value, _ in progress],
+                         [("cleanup", 0), ("cleanup", 50), ("cleanup", 100)])
+
+        def bad_worker(command, **_kwargs):
+            silence(Path(command[-1]))
+
+        with (patch.object(self.engines, "_require"),
+              patch.object(adapters, "_run", side_effect=bad_worker)):
+            with self.assertRaisesRegex(RuntimeError, "original vocal timing"):
+                self.engines.clean_vocal(source, target, self.report, self.stop)
+        self.assertEqual(source.read_bytes(), target.read_bytes())
 
     def test_download_rejects_invalid_hash_and_removes_partial(self):
         target = self.home / "model"
@@ -234,11 +336,11 @@ class AdapterTests(unittest.TestCase):
 
     def test_saved_gpu_preference_is_not_ready_after_device_disappears(self):
         self.engines.runtime.mkdir()
-        self.engines._remember("demucs", "cuda")
+        self.engines._remember("seed-vc", "cuda")
         with patch.object(self.engines, "_python_ready", return_value=True), \
              patch.object(adapters, "_present", return_value=True), \
              patch.object(adapters, "_cuda_available", return_value=False):
-            entry = next(item for item in self.engines.catalog() if item["id"] == "demucs")
+            entry = next(item for item in self.engines.catalog() if item["id"] == "seed-vc")
         self.assertEqual(entry["device"], "cuda")
         self.assertFalse(entry["ready"])
         self.assertIn("device is unavailable", entry["message"])
