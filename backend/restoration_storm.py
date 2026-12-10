@@ -119,7 +119,7 @@ def _cpu_environment(env: dict[str, str]) -> dict[str, str]:
 def _download_source(source: Path, staging: Path, report, stop) -> None:
     if _verified(source, SOURCE_SIZE, SOURCE_SHA):
         return
-    report("download", None, "Downloading the verified StoRM source (1 MB)")
+    report("download", None, "Downloading restoration tools (1 MB)")
     pending = staging / SOURCE_NAME
     request = Request(SOURCE_URL, headers={"User-Agent": "Mymio-Akustia/1"})
     try:
@@ -146,7 +146,7 @@ def install(runtime: Path, models: Path, python: Path, run, env: dict[str, str],
         raise RuntimeError("StoRM needs Python 3.11 and a supported CPU runtime. Choose FRCRN cleanup on this device.")
     _cancel(stop)
     if ready(runtime, models):
-        report("setup", 100, "StoRM is installed")
+        report("setup", 100, "Vocal restoration is installed")
         return
     directory = runtime / ENGINE
     directory.mkdir(parents=True, exist_ok=True)
@@ -155,7 +155,7 @@ def install(runtime: Path, models: Path, python: Path, run, env: dict[str, str],
     source = directory / SOURCE_NAME
     interpreter = _console(python)
     cpu_env = _cpu_environment(env)
-    report("setup", None, "Checking the local CPU audio runtime for StoRM")
+    report("setup", None, "Checking the local CPU audio runtime")
     torch_probe = (
         "import sys, torch, torchaudio; assert sys.version_info[:2] == (3, 11); "
         f"assert torch.__version__.split('+')[0] == {TORCH_VERSION!r}; "
@@ -165,7 +165,7 @@ def install(runtime: Path, models: Path, python: Path, run, env: dict[str, str],
         run([str(interpreter), "-I", "-B", "-c", torch_probe], cwd=directory, env=cpu_env, stop=stop,
             label="StoRM CPU audio runtime check", timeout=90)
     except RuntimeError:
-        report("setup", None, "Installing a private CPU runtime for StoRM. This can take several minutes.")
+        report("setup", None, "Installing a private CPU runtime. This can take several minutes.")
         venv = directory / "python"
         runner = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         if not runner.is_file():
@@ -187,7 +187,7 @@ def install(runtime: Path, models: Path, python: Path, run, env: dict[str, str],
             dependencies = staging / "dependencies"
             requirements = [str(interpreter), "-I", "-B", "-m", "pip", "install", "--no-cache-dir",
                             "--target", str(dependencies)]
-            report("setup", None, "Installing the local StoRM audio libraries")
+            report("setup", None, "Installing the local audio libraries")
             run([*requirements, *LIBRARIES], cwd=directory, env=cpu_env, stop=stop,
                 label="StoRM audio library setup", timeout=1800)
             run([*requirements, "--no-deps", *TORCH_LIBRARIES], cwd=directory, env=cpu_env, stop=stop,
@@ -198,7 +198,7 @@ def install(runtime: Path, models: Path, python: Path, run, env: dict[str, str],
         if not _verified(checkpoint, CHECKPOINT_SIZE, CHECKPOINT_SHA):
             if shutil.disk_usage(checkpoint.parent).free < CHECKPOINT_SIZE:
                 raise RuntimeError("Free at least 1.1 GB for the StoRM checkpoint and retry setup.")
-            report("download", None, "Downloading the publisher’s StoRM WSJ0-Reverb model (1.1 GB)")
+            report("download", None, "Downloading restoration files (1.1 GB)")
             with TemporaryDirectory(prefix="download-", dir=checkpoint.parent) as download:
                 pending = Path(download) / CHECKPOINT_NAME
                 gdown = "import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); runpy.run_module('gdown', run_name='__main__')"
@@ -218,7 +218,7 @@ def install(runtime: Path, models: Path, python: Path, run, env: dict[str, str],
         receipt.write_text(json.dumps({"version": PACKAGE_VERSION, "python": str(interpreter),
                                       "dependencies": dependencies.name}), encoding="utf-8")
         receipt.replace(directory / "setup.json")
-    report("setup", 100, "StoRM is installed")
+    report("setup", 100, "Vocal restoration is installed")
 
 
 def _frames(path: Path) -> int:
@@ -247,13 +247,13 @@ def restore(source: Path, target: Path, *, runtime: Path, models: Path, python: 
         match = re.fullmatch(r"STORM_WINDOW (\d+) ([1-9]\d*)", output)
         if match:
             number, total = map(int, match.groups())
-            report("restoration", min(99, number * 100 // total), f"Restoring vocals with StoRM ({number} of {total})")
+            report("restoration", min(99, number * 100 // total), f"Restoring vocals ({number} of {total})")
         elif output == "STORM_HEADROOM":
             report("restoration", 99, "Keeping restored vocal peaks below the clipping limit")
         elif output == "STORM_SILENCE":
             report("restoration", 99, "The vocal is silent. Kept its original timing and silence.")
 
-    report("restoration", 0, "Loading StoRM Slow on CPU")
+    report("restoration", 0, "Loading vocal restoration.")
     directory = runtime / ENGINE
     target.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix="restoration-", dir=target.parent) as scratch:
@@ -268,7 +268,7 @@ def restore(source: Path, target: Path, *, runtime: Path, models: Path, python: 
             raise RuntimeError("StoRM did not preserve the original vocal timing.")
         _cancel(stop)
         staged.replace(target)
-    report("restoration", 100, "StoRM vocal restoration is ready")
+    report("restoration", 100, "Vocal restoration is ready")
     return target
 
 

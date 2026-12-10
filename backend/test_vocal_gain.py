@@ -7,8 +7,8 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from backend.akustia_runtime import Runtime
-from backend.vocal_gain import RATE, apply_auto_gain, apply_gain_rider
+from backend.akustia_runtime import Runtime, _vocal_processing_settings
+from backend.vocal_gain import RATE, analyze_vocal_gain, apply_auto_gain, apply_gain_rider
 
 
 @pytest.fixture
@@ -117,3 +117,34 @@ def test_cancelled_rider_preserves_destination(runtime, tmp_path):
         apply_gain_rider(runtime, source, target, frames, None, 3, stop)
 
     assert target.read_bytes() == b"previous result"
+
+
+def test_automatic_modes_measure_original_and_manual_modes_use_the_selected_targets(runtime, tmp_path):
+    original, cleaned, target = [tmp_path / file for file in ("original.wav", "cleaned.wav", "target.wav")]
+    frames = _write(original, np.concatenate((_tone(1, .075), _tone(1, .16), _tone(1.5, .2))))
+    _write(cleaned, _tone(3.5, .1))
+    stop = Event()
+    options = {"auto_gain": True, "gain_rider": True, "dynamics": False}
+    raw = analyze_vocal_gain(runtime, original, frames, stop, auto_gain=True, gain_rider=True)
+    processed = analyze_vocal_gain(runtime, cleaned, frames, stop, auto_gain=True, gain_rider=True)
+    assert raw["auto_gain_lufs"] > processed["auto_gain_lufs"] + 1
+    assert raw["rider_target_dbfs"] > processed["rider_target_dbfs"] + 1
+    assert raw["rider_range_db"] > processed["rider_range_db"]
+
+    automatic = _vocal_processing_settings({**options, "auto_gain_mode": "automatic", "gain_rider_mode": "automatic"})
+    levels = runtime.prepare_vocal_processing(cleaned, target, frames, {}, automatic, stop, lambda *_: None,
+                                              analysis_source=original)
+    assert levels["auto_gain"]["target_mode"] == "automatic"
+    assert levels["auto_gain"]["target_lufs"] == raw["auto_gain_lufs"]
+    assert levels["gain_rider"]["target_mode"] == "automatic"
+    assert levels["gain_rider"]["target_dbfs"] == pytest.approx(raw["rider_target_dbfs"], abs=.001)
+    assert levels["gain_rider"]["range_db"] == raw["rider_range_db"]
+
+    manual = _vocal_processing_settings({**options, "auto_gain_lufs": -20, "gain_rider_mode": "manual",
+                                         "rider_target_dbfs": -25, "rider_range_db": 5})
+    levels = runtime.prepare_vocal_processing(cleaned, target, frames, {}, manual, stop, lambda *_: None,
+                                              analysis_source=original)
+    assert levels["auto_gain"]["target_lufs"] == -20
+    assert levels["gain_rider"]["target_mode"] == "manual"
+    assert levels["gain_rider"]["target_dbfs"] == -25
+    assert levels["gain_rider"]["range_db"] == 5

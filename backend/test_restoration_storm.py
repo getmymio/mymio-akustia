@@ -72,6 +72,6 @@ def test_restoration_publishes_only_after_timing_and_cancel_checks(monkeypatch, 
         assert restore() == target
         assert storm._frames(target) == 4800
         assert reports[-1][:2] == ("restoration", 100)
-    assert ("restoration", 50, "Restoring vocals with StoRM (1 of 2)") in reports
+    assert ("restoration", 50, "Restoring vocals (1 of 2)") in reports
     if failure:
         assert target.read_bytes() == b"previous render"

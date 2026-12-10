@@ -5,13 +5,21 @@ import { runtimeMessages } from '../site/locale-messages.js';
 import { queueMessages } from '../site/locale-queue-messages.js';
 import { staticMessages } from '../site/locale-static.js';
 import { guideMessages } from '../site/locale-guide.js';
+import { splitMessages } from '../site/locale-split.js';
 import { videoMessages } from '../site/locale-video.js';
+import { mixMessages } from '../site/locale-mix.js';
+import { renderQueueMessages } from '../site/locale-render-queue.js';
+import { resultsMessages } from '../site/locale-results.js';
+import { recipeMessages } from '../site/locale-recipe.js';
+import { lyricVideoMessages } from '../site/locale-lyric-video.js';
 import {
-  ACCENT_ENGINE, CLEANUP_ENGINE, DEFAULT_RESTORATION, SEPARATION_ENGINE, preferredReference,
+  ACCENT_ENGINE, DEFAULT_RESTORATION, DEREVERB_ENGINE, ENHANCEMENT_ENGINE, SEPARATION_ENGINE, preferredReference,
   restorationAvailable, restorationForTask, supportsPolishAccent, tasks, workflowModels, workflowTask,
 } from '../site/workflows.js';
 
 const locales = ['en', 'pl', 'de', 'fr', 'it', 'sv', 'es'];
+const dictionaries = [staticMessages, runtimeMessages, queueMessages, guideMessages, videoMessages,
+  splitMessages, mixMessages, renderQueueMessages, resultsMessages, recipeMessages, lyricVideoMessages];
 const tokens = value => [...new Set(value.match(/\{\w+\}/g))].sort();
 const browser = { languages: ['nl-NL', 'pl-PL', 'de-DE'] };
 const saved = new Map();
@@ -23,11 +31,64 @@ Object.defineProperties(globalThis, {
   } },
 });
 const { LANGUAGES, getLanguage, getLanguagePreference, setLanguagePreference, t } = await import('../site/locale.js');
+const { remixSources } = await import('../site/mix-controls.js');
+const { savedGuidePitch } = await import('../site/pre-swap-pitch.js');
+const { renderGroupId } = await import('../site/jobs.js');
+const { latestVersion } = await import('../site/results.js');
+
+test('video exports remain separate queue entries without taking the latest audio result', () => {
+  const root = { id: 'song', kind: 'music', status: 'completed', created_at: 1, artifacts: [{ name: 'mix.wav' }] };
+  const mix = { ...root, id: 'remix', kind: 'remix', song_job_id: root.id, parent_job_id: root.id, created_at: 2 };
+  const first = { ...mix, id: 'video-1', kind: 'video', parent_job_id: mix.id, created_at: 3,
+    artifacts: [{ name: 'quick-video.mp4' }] };
+  const second = { ...first, id: 'video-2', created_at: 4 };
+  const jobs = [root, mix, first, second];
+  const ids = new Set(jobs.map(job => job.id));
+  assert.deepEqual(jobs.map(job => renderGroupId(job, ids)), ['song', 'song', 'video-1', 'video-2']);
+  assert.equal(first.parent_job_id, mix.id);
+  assert.equal(latestVersion(jobs, 'audio'), mix);
+  assert.equal(latestVersion(jobs, 'video'), second);
+  assert.equal(latestVersion(jobs), second);
+});
+
+test('finished vocals and completed splits offer the right starting point for a remix', () => {
+  const render = (id, kind, names, assignment) => ({
+    id, kind, status: 'completed', artifacts: names.map(name => ({ name })), assignment,
+  });
+  const split = render('split', 'split', ['vocals.wav', 'backing.wav', 'vocal-stage-restoration.wav']);
+  const legacy = render('swap', 'split-replace', ['vocals.wav', 'original-vocals.wav'], { source_job: 'split' });
+  const solo = render('solo', 'vocals', ['vocals.wav', 'dry-vocals.wav']);
+  assert.deepEqual(remixSources(split, [split]), {
+    tracks: ['vocal-stage-restoration.wav', 'vocals.wav'], hasBacking: true,
+  });
+  assert.deepEqual(remixSources(legacy, [split, legacy]), {
+    tracks: ['vocals.wav', 'original-vocals.wav'], hasBacking: true,
+  });
+  assert.deepEqual(remixSources(solo, [solo]), { tracks: ['dry-vocals.wav'], hasBacking: false });
+  assert.equal(remixSources(render('music', 'music', ['mix.wav']), []), null);
+});
+
+test('pitch retakes follow the converted vocal through finished remix versions', () => {
+  const replacement = {
+    id: 'original', kind: 'replace', status: 'completed', retry_available: true,
+    artifacts: [{ name: 'original-vocals.wav' }, { name: 'backing.wav' }],
+    assignment: { voice: 'profile' },
+  };
+  const remix = {
+    id: 'mix', kind: 'remix', status: 'completed',
+    assignment: { source_job: replacement.id, stem: 'dry-vocals.wav' },
+  };
+  assert.equal(savedGuidePitch(remix, [replacement, remix]), 0);
+  assert.equal(savedGuidePitch({ ...remix, pre_swap_pitch_editable: true, pre_swap_pitch: -3 }, []), -3);
+  assert.equal(savedGuidePitch({ ...remix, assignment: { ...remix.assignment, stem: 'original-vocals.wav' } },
+    [replacement]), undefined);
+  assert.equal(savedGuidePitch({ ...replacement, assignment: { voice: 'profile', accent_conversion: true } }, []), undefined);
+});
 
 test('every interface message has a translation and matching placeholders', () => {
   assert.deepEqual(Object.keys(LANGUAGES), locales);
   const messageKeys = new Set();
-  for (const dictionary of [staticMessages, runtimeMessages, queueMessages, guideMessages, videoMessages]) {
+  for (const dictionary of dictionaries) {
     assert.deepEqual(Object.keys(dictionary).sort(), locales.toSorted());
     const keys = Object.keys(dictionary.en).sort();
     for (const key of keys) {
@@ -53,11 +114,11 @@ test('each workflow picks its own model requirements and a translated guide', ()
   const cases = [
     ['music', false, false, ['ace-step']],
     ['vocals', false, false, ['ace-step', SEPARATION_ENGINE]],
-    ['vocals', true, false, ['ace-step', SEPARATION_ENGINE, CLEANUP_ENGINE, DEFAULT_RESTORATION, 'seed-vc']],
-    ['vocals', true, true, [CLEANUP_ENGINE, DEFAULT_RESTORATION, 'seed-vc']],
-    ['replace', true, false, [SEPARATION_ENGINE, CLEANUP_ENGINE, DEFAULT_RESTORATION, 'seed-vc']],
+    ['vocals', true, false, ['ace-step', SEPARATION_ENGINE, DEREVERB_ENGINE, ENHANCEMENT_ENGINE, DEFAULT_RESTORATION, 'seed-vc']],
+    ['vocals', true, true, [DEREVERB_ENGINE, ENHANCEMENT_ENGINE, DEFAULT_RESTORATION, 'seed-vc']],
+    ['replace', true, false, [SEPARATION_ENGINE, DEREVERB_ENGINE, ENHANCEMENT_ENGINE, DEFAULT_RESTORATION, 'seed-vc']],
     ['replace', false, false, [SEPARATION_ENGINE]],
-    ['replace', true, false, [SEPARATION_ENGINE, CLEANUP_ENGINE, DEFAULT_RESTORATION, ACCENT_ENGINE], true],
+    ['replace', true, false, [SEPARATION_ENGINE, DEREVERB_ENGINE, ENHANCEMENT_ENGINE, DEFAULT_RESTORATION, ACCENT_ENGINE], true],
   ];
   for (const [kind, profile, hasGuide, models, accent = false] of cases) {
     const id = workflowTask(kind, profile, hasGuide, accent);
@@ -74,11 +135,11 @@ test('each workflow picks its own model requirements and a translated guide', ()
 
 test('the selected restorer is required only between cleanup and a saved-voice conversion', () => {
   for (const id of ['generated-guide', 'recorded-guide', 'replace-voice', 'replace-accent']) {
-    assert.equal(restorationForTask(id), 'apollo');
-    assert.equal(restorationForTask(id, 'invalid'), 'apollo');
+    assert.equal(restorationForTask(id), 'mossformer-sr');
+    assert.equal(restorationForTask(id, 'invalid'), 'mossformer-sr');
     assert.equal(restorationForTask(id, 'storm'), 'storm');
     const models = workflowModels(id, 'storm');
-    assert.equal(models[models.indexOf(CLEANUP_ENGINE) + 1], 'storm');
+    assert.equal(models[models.indexOf(ENHANCEMENT_ENGINE) + 1], 'storm');
     assert(!models.includes('apollo'));
   }
   for (const id of ['music', 'designed-vocal', 'replace-file']) {
@@ -88,18 +149,31 @@ test('the selected restorer is required only between cleanup and a saved-voice c
   }
 });
 
+test('bypassed stages do not block conversion on unused models', () => {
+  assert.deepEqual(workflowModels('recorded-guide', 'storm', { dereverb: false, denoise: false, restore: false }),
+    ['seed-vc']);
+  assert.deepEqual(workflowModels('replace-accent', 'apollo', { dereverb: false, denoise: true, restore: false }),
+    [SEPARATION_ENGINE, ENHANCEMENT_ENGINE, ACCENT_ENGINE]);
+});
+
 test('pre-swap stages start collapsed and expose independent controls in processing order', () => {
   const html = readFileSync(new URL('../site/index.html', import.meta.url), 'utf8');
-  const settings = html.match(/<details id="vocal-processing"[^>]* hidden>[\s\S]*?<\/details>/)?.[0];
-  assert(settings, 'vocal processing starts hidden for non-conversion workflows');
-  assert.doesNotMatch(settings, /<details[^>]+\bopen\b/);
-  const toggles = [...settings.matchAll(/<input id="([^"]+)" type="checkbox"([^>]*)>/g)];
+  for (const id of ['vocal-processing', 'singer-vocal-processing']) {
+    const settings = html.match(new RegExp(`<details id="${id}"[^>]* hidden>`))?.[0];
+    assert(settings, 'vocal processing starts hidden and collapsed');
+    assert.doesNotMatch(settings, /\bopen\b/);
+  }
+  const template = html.match(/<template id="vocal-processing-template">([\s\S]*?)<\/template>/)?.[1];
+  assert(template);
+  const toggles = [...template.matchAll(/data-vocal-gain="([^"]+)">\s*<label[^>]*><input type="checkbox"([^>]*)>/g)];
   assert.deepEqual(toggles.map(([, id, attributes]) => [id, /\bchecked\b/.test(attributes)]), [
-    ['vocal-auto-gain', false], ['vocal-gain-rider', false], ['vocal-dynamics', true],
+    ['auto_gain', false], ['gain_rider', false], ['dynamics', true],
   ]);
-  assert.match(settings, /id="vocal-auto-gain-lufs"[^>]*value="-18"/);
-  assert.doesNotMatch(settings, /id="vocal-rider-target-dbfs"[^>]*\bvalue=/);
-  assert.match(settings, /id="vocal-rider-range-db"[^>]*min="3" max="6"[^>]*value="4"/);
+  const modes = [...template.matchAll(/<select><option value="automatic"[^>]*>[^<]*<\/option><option value="manual"/g)];
+  assert.equal(modes.length, 2);
+  assert.match(template, /data-vocal-field="auto_gain_lufs"[^>]*value="-18"/);
+  assert.match(template, /data-vocal-field="rider_target_dbfs"[^>]*value="-18"/);
+  assert.match(template, /data-vocal-field="rider_range_db"[^>]*min="3" max="6"[^>]*value="4"/);
 });
 
 test('restorer availability follows model setup and readiness in the host catalog', () => {
@@ -151,4 +225,27 @@ test('automatic locale follows browser preferences and a manual selection surviv
   assert.equal(reloadedLocale.getLanguage(), 'sv');
   assert.equal(setLanguagePreference('unsupported'), 'en');
   assert.equal(getLanguagePreference(), 'auto');
+});
+
+test('the shared vocal workspace prepares the singer tracks before splitting', () => {
+  const html = readFileSync(new URL('../site/index.html', import.meta.url), 'utf8');
+  assert.match(html, /name="replace-style" value="split"/);
+  assert.doesNotMatch(html, /id="tab-split"/);
+  const voiceStages = [...html.matchAll(/data-vocal-stage="([^"]+)"/g)].map(match => match[1]);
+  assert.deepEqual(voiceStages, ['high_pass', 'dereverb', 'denoise', 'low_pass', 'restore']);
+  assert.deepEqual(workflowModels('split-mix', 'storm'), [
+    SEPARATION_ENGINE, DEREVERB_ENGINE, ENHANCEMENT_ENGINE, 'storm', 'singer-split',
+  ]);
+  assert.deepEqual(workflowModels('split-replace'), ['seed-vc']);
+});
+
+test('model names are absent from visible translations and initial HTML labels', () => {
+  const modelName = /\b(?:ACE[- ]Step|BS[- ]RoFormer|Mel[- ]Band|FRCRN|ViperX|MossFormer2|Seed[- ]VC|Apollo|StoRM|DiariZen|WavLM)\b/i;
+  for (const dictionary of dictionaries) {
+    for (const messages of Object.values(dictionary)) {
+      for (const [key, message] of Object.entries(messages)) assert.doesNotMatch(message, modelName, key);
+    }
+  }
+  const html = readFileSync(new URL('../site/index.html', import.meta.url), 'utf8');
+  assert.doesNotMatch(html.replace(/<[^>]+>/g, ''), modelName);
 });

@@ -30,6 +30,8 @@ from urllib.request import Request, urlopen
 import wave
 import zipfile
 
+from . import pitch_shift, vocal_split
+
 
 Report = Callable[[str, int | None, str], None]
 
@@ -53,13 +55,19 @@ SEED_REFERENCE_MAX_SECONDS = 25
 SEED_CONFIG = "config_dit_mel_seed_uvit_whisper_base_f0_44k.yml"
 SEPARATION_ENGINE = "bs-roformer"
 FRCRN_ENGINE = "frcrn"
-RESTORATION_ENGINES = {"apollo": "Apollo (Fast)", "storm": "StoRM (Slow)"}
+CLEANUP_ENGINE = "mossformer-cleanup"
+DEREVERB_ENGINE = "mel-band-dereverb"
+ENHANCEMENT_ENGINE = "mossformer-se"
+DEFAULT_RESTORATION = "mossformer-sr"
+RESTORATION_ENGINES = {"apollo": "Fast restoration", DEFAULT_RESTORATION: "Balanced restoration", "storm": "Slow restoration"}
 ROFORMER_VERSION = "v0.1.0"
 ROFORMER_REPO = "chenmozhijin/BSRoformer.cpp"
 ROFORMER_REVISION = "9bc935c477c22b89972374eca096a6311405350c"
 ROFORMER_CONFIG_REVISION = "a939b38dcf606c6e444aadacd133ef741e4df507"
 ACCENT_ENGINE = "seed-vc-accent"
-STAGES = {"ace-step": "Music generation", SEPARATION_ENGINE: "Vocal separation", FRCRN_ENGINE: "FRCRN vocal cleanup",
+STAGES = {pitch_shift.ENGINE: "Vocal pitch", vocal_split.ENGINE: "Singer analysis", "ace-step": "Music generation", SEPARATION_ENGINE: "Vocal separation", FRCRN_ENGINE: "FRCRN vocal cleanup",
+          CLEANUP_ENGINE: "Stereo de-reverb and MossFormer2 vocal cleanup",
+          DEREVERB_ENGINE: "Stereo Mel-Band de-reverb", ENHANCEMENT_ENGINE: "MossFormer2 SE denoising",
           **RESTORATION_ENGINES,
           "seed-vc": "Singing voice conversion",
           ACCENT_ENGINE: "Seed-VC V2 Polish accent conversion"}
@@ -83,6 +91,14 @@ ROFORMER_CONFIG = Weight("model_bs_roformer_ep_317_sdr_12.9755.yaml", 1881,
                          "42e5635ceab7287b83d9591c9880966f0b61cff26a0a40a29d236bacb32e5f2c")
 ROFORMER_CONVERTER = Weight("convert_to_gguf.py", 24067,
                             "9e338fcec8a620f7f392e4ac6de993e975a18cfecace86abde02d369ef7bea2d")
+MEL_REPOSITORY = "anvuew/dereverb_mel_band_roformer"
+MEL_REVISION = "cef05ad2b5b3145ea5c149d3ad5d1f8439b34d06"
+MEL_CHECKPOINT = Weight("dereverb_mel_band_roformer_less_aggressive_anvuew_sdr_18.8050.ckpt", 913107578,
+                        "0db8f1b41c00cead1112e967262a12802fd32e76c0c3a8eb207e772bae25d07b")
+MEL_CONFIG = Weight("dereverb_mel_band_roformer_anvuew.yaml", 1846,
+                    "66963a9d60756076506a230b4e503c553a3beb7b4e9a10e6bcc73dee9dbd4866")
+MEL_MODEL = Weight("anvuew-mel-less-stereo-fp16.gguf", 457008704,
+                   "e7471755295f1221af33fa55472859cf0b8601bf534617857d026e750b96ba8f")
 ROFORMER_RELEASES = {
     ("Windows", "x64", "cpu"): Weight("BSRoformer-windows-x64-msvc.zip", 671031,
                                       "e002811d56605bce6a51c275cf8f9ba447a3707771289ea6fbcca7f4d3e9ba1f"),
@@ -247,7 +263,7 @@ def local_asset(repo_id, model_filename, config_filename=None):
 
 
 vc_wrapper.load_custom_model_from_hf = local_asset
-print('Loading Seed-VC V2 accent and speech models', flush=True)
+print('Loading the accent conversion tools', flush=True)
 model = instantiate(config)
 model.load_checkpoints(
     cfm_checkpoint_path=str(root / 'voice-conversion/v2/cfm_small.pth'),
@@ -317,7 +333,7 @@ def _present(path: Path, size: int) -> bool:
         return False
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=128)
 def _pinned_digest(path: Path, size: int, mtime_ns: int, ctime_ns: int) -> str:
     # The stat values keep the cache key tied to this file revision.
     with path.open("rb") as stream:
@@ -585,8 +601,50 @@ def _stop_process(process: subprocess.Popen[str]) -> None:
     process.wait(timeout=5)
 
 
+class WorkerFailure(RuntimeError):
+    def __init__(self, message, reason, returncode=None, diagnostic_tail=""):
+        super().__init__(message)
+        self.reason = reason
+        self.returncode = returncode
+        self.diagnostic_tail = diagnostic_tail
+
+
+def worker_reason(output):
+    diagnostic = output.lower()
+    scores = (
+        ("invalid_audio", ("akustia_nonfinite_wave", "akustia_unusable_voice_wave",
+                           "returned invalid audio", "returned a silent or invalid vocal")),
+        ("arithmetic", ("akustia_cpu_arithmetic_failed",)),
+        ("memory", ("out of memory", "bad_alloc", "cannot allocate memory", "not enough memory",
+                    "paging file is too small", "memoryerror")),
+        ("disk_space", ("no space left", "disk full", "not enough space on the disk")),
+        ("filter_range", ("digital filter critical frequencies", "filter critical frequencies must")),
+        ("audio_timing", ("did not preserve the vocal timing", "did not preserve the original vocal timing",
+                          "changed the track length", "unexpected timing or audio format", "did not match the song timing")),
+        ("damaged_download", ("did not pass its checksum", "failed verification", "ended before the expected file size")),
+        ("permissions", ("permissionerror", "access is denied", "permission denied")),
+        ("network", ("could not download", "connection refused", "remote end closed connection")),
+        ("decode_audio", ("invalid data found when processing input", "could not be decoded", "moov atom not found")),
+        ("dependency", ("modulenotfounderror", "dll load failed", "importerror", "winerror 126")),
+        ("device", ("ggml_backend=", "cuda is not available")),
+    )
+    return next((reason for reason, tokens in scores if any(token in diagnostic for token in tokens)), "worker_exit")
+
+
+def _worker_clock():
+    """Windows' unbiased clock excludes time the computer spent suspended."""
+    if os.name == "nt":
+        import ctypes
+
+        ticks = ctypes.c_ulonglong()
+        if ctypes.windll.kernel32.QueryUnbiasedInterruptTime(ctypes.byref(ticks)):
+            return ticks.value / 10_000_000
+    return time.monotonic()
+
+
 def _run(command: list[str], *, cwd: Path, env: dict[str, str], stop: threading.Event,
-         label: str, timeout: int = 3600, observe: Callable[[str], None] | None = None) -> None:
+         label: str, timeout: int = 3600, observe: Callable[[str], bool | None] | None = None,
+         progress_timeout: int | None = None) -> None:
     _check_cancel(stop)
     tail: deque[str] = deque(maxlen=30)
     updates: deque[str] = deque(maxlen=100)
@@ -597,7 +655,8 @@ def _run(command: list[str], *, cwd: Path, env: dict[str, str], stop: threading.
                                    encoding="utf-8", errors="replace", creationflags=creationflags,
                                    start_new_session=os.name != "nt")
     except OSError as exc:
-        raise RuntimeError(f"Could not start {label}. Check its runtime in Akustia setup.") from exc
+        raise WorkerFailure(f"Could not start {label}. Check its runtime in Akustia setup.",
+                            "worker_start", diagnostic_tail=str(exc)) from exc
 
     def read_output() -> None:
         assert process.stdout is not None
@@ -608,20 +667,25 @@ def _run(command: list[str], *, cwd: Path, env: dict[str, str], stop: threading.
                     updates.append(line)
 
     def report_updates() -> None:
+        nonlocal last_progress
         if observe:
             while updates:
-                observe(updates.popleft())
+                if observe(updates.popleft()):
+                    last_progress = _worker_clock()
 
     reader = threading.Thread(target=read_output, daemon=True)
     reader.start()
-    deadline = time.monotonic() + timeout
+    last_progress = _worker_clock()
+    deadline = last_progress + timeout
     try:
         while process.poll() is None:
             stop.wait(0.2)
             _check_cancel(stop)
             report_updates()
-            if time.monotonic() > deadline:
-                raise RuntimeError(f"{label} ran out of time. Try a shorter clip or review the engine setup.")
+            now = _worker_clock()
+            if now > deadline or (progress_timeout is not None and now - last_progress > progress_timeout):
+                raise WorkerFailure(f"{label} ran out of time. Try a shorter clip or review the engine setup.",
+                                    "timeout", diagnostic_tail="".join(tail.copy()))
         reader.join(timeout=2)
         _check_cancel(stop)
         report_updates()
@@ -630,24 +694,25 @@ def _run(command: list[str], *, cwd: Path, env: dict[str, str], stop: threading.
             _stop_process(process)
         reader.join(timeout=2)
     if process.returncode:
-        diagnostic = "".join(tail).lower()
+        output = "".join(tail.copy())
+        reason = worker_reason(output)
+        diagnostic = output.lower()
+        message = None
         if "akustia_nonfinite_wave" in diagnostic:
-            raise RuntimeError("The voice model returned invalid audio. Try a different clean recording and render again.")
-        if "akustia_unusable_voice_wave" in diagnostic:
-            raise RuntimeError("The voice model returned silent or severely distorted audio. Try a different clean recording and render again.")
-        if "akustia_cpu_arithmetic_failed" in diagnostic:
-            raise RuntimeError("The installed CPU audio libraries produced incorrect results. Repair this model in Akustia setup.")
-        if "ggml_backend=" in diagnostic or "cuda is not available" in diagnostic:
-            guidance = "The selected device is unavailable. Choose CPU in Akustia setup or check the GPU runtime."
-        elif any(token in diagnostic for token in ("out of memory", "bad_alloc", "cannot allocate memory")):
-            guidance = "The device ran out of memory. Try a shorter clip, free memory or switch to CPU."
-        elif "no space left" in diagnostic or "disk full" in diagnostic:
-            guidance = "Free disk space and retry."
-        elif "modulenotfounderror" in diagnostic or "dll load failed" in diagnostic:
-            guidance = "Repair the runtime in Akustia setup. A dependency could not be loaded."
-        else:
-            guidance = "Check Akustia setup and try again."
-        raise RuntimeError(f"{label} exited with code {process.returncode}. {guidance}")
+            message = "The voice model returned invalid audio. Try a different clean recording and render again."
+        elif "akustia_unusable_voice_wave" in diagnostic:
+            message = "The voice model returned silent or severely distorted audio. Try a different clean recording and render again."
+        elif reason == "arithmetic":
+            message = "The installed CPU audio libraries produced incorrect results. Repair this model in Akustia setup."
+        guidance = {
+            "device": "The selected device is unavailable. Choose CPU in Akustia setup or check the GPU runtime.",
+            "memory": "The device ran out of memory. Try a shorter clip, free memory or switch to CPU.",
+            "disk_space": "Free disk space and retry.",
+            "dependency": "Repair the runtime in Akustia setup. A dependency could not be loaded.",
+        }
+        hint = guidance.get(reason, "Check Akustia setup and try again.")
+        raise WorkerFailure(message or f"{label} exited with code {process.returncode}. {hint}",
+                            reason, process.returncode, output)
 
 
 def _checked_wav(path: Path) -> Path:
@@ -755,7 +820,7 @@ class Engines:
         return self._python(engine, device).is_file() and self._settings(engine).get("torch_version") == expected
 
     def _device(self, engine: str, candidate: str | None = None) -> str:
-        if engine == FRCRN_ENGINE or engine in RESTORATION_ENGINES:
+        if engine in (pitch_shift.ENGINE, vocal_split.ENGINE, FRCRN_ENGINE, CLEANUP_ENGINE, DEREVERB_ENGINE, ENHANCEMENT_ENGINE) or engine in RESTORATION_ENGINES:
             if candidate in (None, "", "auto", "cpu"):
                 return "cpu"
             raise RuntimeError(f"{STAGES[engine]} runs on CPU. Choose CPU in Akustia setup.")
@@ -781,6 +846,9 @@ class Engines:
     def _roformer_model(self) -> Path:
         return self.models / SEPARATION_ENGINE / ROFORMER_MODEL.name
 
+    def _mel_model(self) -> Path:
+        return self.models / CLEANUP_ENGINE / MEL_MODEL.name
+
     def _frcrn_assets(self) -> Path:
         return self.models / FRCRN_ENGINE
 
@@ -792,7 +860,7 @@ class Engines:
         if engine == "storm":
             from . import restoration_storm
             return restoration_storm
-        raise ValueError("Choose Apollo or StoRM for vocal restoration.")
+        raise ValueError("Choose an available vocal restoration model.")
 
     def _restoration_options(self, stop: threading.Event, report: Report) -> dict:
         return {"runtime": self.runtime, "models": self.models,
@@ -852,7 +920,22 @@ class Engines:
         external_ace = "AKUSTIA_ACE_BIN" in os.environ
         for engine, label in STAGES.items():
             device = self._device(engine)
-            if engine == "ace-step":
+            if engine == pitch_shift.ENGINE:
+                runtime_ready = model_ready = pitch_shift.ready(self.runtime, self.models)
+                can_setup = pitch_shift.supported()
+                devices = ["cpu"] if can_setup else []
+                download_gb = 0.0 if model_ready else 0.24
+                size_label = "240 MB plus any missing CPU audio libraries"
+                missing_runtime = "Install Vocal pitch from Akustia setup."
+            elif engine == vocal_split.ENGINE:
+                runtime_ready = model_ready = vocal_split.ready(self.runtime, self.models)
+                can_setup = vocal_split.supported()
+                devices = ["cpu"] if can_setup else []
+                download_gb = 0.0 if model_ready else 0.32
+                size_label = "320 MB plus the first-time CPU audio libraries"
+                missing_runtime = ("Install singer analysis from Akustia setup." if can_setup else
+                                   "Singer analysis is unavailable on this platform.")
+            elif engine == "ace-step":
                 runtime_ready = all(tool.is_file() for tool in self._ace_tools())
                 model_ready = all(_present(self._ace_models() / item.name, item.size) for item in ACE_WEIGHTS)
                 devices = ["cpu", "vulkan"] if external_ace else ["cpu"]
@@ -876,7 +959,7 @@ class Engines:
                               else "640 MB for the model source plus a first-time conversion runtime")
                 missing_runtime = "Install BS-RoFormer and the ViperX vocal separation model."
                 if not supported:
-                    missing_runtime = "The BS-RoFormer runner is unavailable for this platform."
+                    missing_runtime = "The vocal separation tools are unavailable on this platform."
                 elif not can_setup:
                     missing_runtime = "For Intel Macs, copy the verified ViperX GGUF from a setup on another computer."
             elif engine == FRCRN_ENGINE:
@@ -889,6 +972,30 @@ class Engines:
                 size_label = "161 MB for the vocal cleaner, plus CPU audio libraries if needed"
                 missing_runtime = ("Install FRCRN to clean vocals before replacement." if can_setup else
                                    "Use a compatible local PyTorch interpreter for FRCRN setup on Intel Macs.")
+            elif engine == DEREVERB_ENGINE:
+                runtime_ready = self._roformer_tool_ready("cpu")
+                model_ready = _pinned_asset_ready(self._mel_model(), MEL_MODEL)
+                can_setup = _roformer_release("cpu") is not None and (model_ready or _roformer_converter_supported())
+                devices = ["cpu"] if can_setup or runtime_ready else []
+                download_gb = 0.0 if model_ready else .913
+                size_label = "913 MB for the stereo de-reverb checkpoint"
+                missing_runtime = ("Install stereo de-reverb from Akustia setup." if can_setup else
+                                   "Stereo de-reverb cannot be installed on this system.")
+            elif engine in (CLEANUP_ENGINE, ENHANCEMENT_ENGINE, DEFAULT_RESTORATION):
+                from . import mossformer
+                cleanup = engine == CLEANUP_ENGINE
+                runtime_ready = mossformer.runtime_ready(self.runtime) and (not cleanup or self._roformer_tool_ready("cpu"))
+                mel_ready = not cleanup or _pinned_asset_ready(self._mel_model(), MEL_MODEL)
+                model_ready = mel_ready and mossformer.model_ready(
+                    self.runtime, self.models, "sr" if engine == DEFAULT_RESTORATION else "se")
+                can_setup = mossformer.supported() and (not cleanup or (
+                    _roformer_release("cpu") is not None and (mel_ready or _roformer_converter_supported())))
+                devices = ["cpu"] if can_setup or runtime_ready else []
+                download_gb = 0.0 if model_ready else (
+                    .44 if engine == DEFAULT_RESTORATION else 1.14 if not mel_ready else .22)
+                size_label = f"{round(download_gb * 1000)} MB for model files, plus CPU audio libraries if needed"
+                missing_runtime = (f"Install {label} from Akustia setup." if can_setup else
+                                   f"The local {label} setup is unavailable on this system.")
             elif engine in RESTORATION_ENGINES:
                 module = self._restoration_module(engine)
                 runtime_ready = model_ready = module.ready(self.runtime, self.models)
@@ -1115,9 +1222,12 @@ class Engines:
             for path in sorted(binaries.iterdir(), key=lambda file: file.name == tool.name):
                 path.replace(tool.parent / path.name)
 
-    def _prepare_roformer_model(self, report: Report, stop: threading.Event) -> None:
-        model = self._roformer_model()
-        if _pinned_asset_ready(model, ROFORMER_MODEL):
+    def _prepare_roformer_model(self, report: Report, stop: threading.Event, *, mel=False) -> None:
+        model = self._mel_model() if mel else self._roformer_model()
+        expected = MEL_MODEL if mel else ROFORMER_MODEL
+        checkpoint = MEL_CHECKPOINT if mel else ROFORMER_CHECKPOINT
+        config = MEL_CONFIG if mel else ROFORMER_CONFIG
+        if _pinned_asset_ready(model, expected):
             return
         model.parent.mkdir(parents=True, exist_ok=True)
         if shutil.disk_usage(model.parent).free < 3 * 1024**3:
@@ -1128,9 +1238,12 @@ class Engines:
             converter_url = f"https://raw.githubusercontent.com/{ROFORMER_REPO}/{ROFORMER_REVISION}/scripts/"
             config_url = ("https://raw.githubusercontent.com/ZFTurbo/Music-Source-Separation-Training/"
                           f"{ROFORMER_CONFIG_REVISION}/configs/viperx/")
-            for base, weight in ((checkpoint_url, ROFORMER_CHECKPOINT), (converter_url, ROFORMER_CONVERTER),
-                                 (config_url, ROFORMER_CONFIG)):
-                _download(base + weight.name, scratch / weight.name, weight, report, stop, weight.name)
+            urls = [(converter_url + ROFORMER_CONVERTER.name, ROFORMER_CONVERTER)]
+            for base_url, weight in ((checkpoint_url, checkpoint), (config_url, config)):
+                url = _asset_url(MEL_REPOSITORY, MEL_REVISION, weight.name) if mel else base_url + weight.name
+                urls.append((url, weight))
+            for url, weight in urls:
+                _download(url, scratch / weight.name, weight, report, stop, weight.name)
             env = self._base_env()
             env.update(CUDA_VISIBLE_DEVICES="-1", TORCH_FORCE_WEIGHTS_ONLY_LOAD="1", OMP_NUM_THREADS="2")
             python = scratch / ("converter/Scripts/python.exe" if os.name == "nt" else "converter/bin/python")
@@ -1146,13 +1259,15 @@ class Engines:
             _run([str(python), "-m", "pip", "install", "numpy==1.26.4", "scipy==1.13.1",
                   "gguf==0.19.0", "librosa==0.10.2", "einops==0.8.2", "PyYAML==6.0.2"],
                  cwd=scratch, env=env, stop=stop, label="BS-RoFormer GGUF conversion libraries")
-            report("setup", None, "Preparing the ViperX FP16 model locally.")
-            converted = scratch / ROFORMER_MODEL.name
-            _run([str(python), str(scratch / ROFORMER_CONVERTER.name), "--ckpt", str(scratch / ROFORMER_CHECKPOINT.name),
-                  "--config", str(scratch / ROFORMER_CONFIG.name), "--out", str(converted), "--dtype", "fp16", "--arch", "bs"],
-                 cwd=scratch, env=env, stop=stop, label="ViperX FP16 model conversion")
-            if not _pinned_asset_ready(converted, ROFORMER_MODEL):
-                raise RuntimeError("The converted BS-RoFormer model did not match the verified ViperX checkpoint.")
+            model_label = "anvuew stereo de-reverb" if mel else "ViperX vocal separation"
+            report("setup", None, f"Preparing {model_label} locally.")
+            converted = scratch / expected.name
+            _run([str(python), str(scratch / ROFORMER_CONVERTER.name), "--ckpt", str(scratch / checkpoint.name),
+                  "--config", str(scratch / config.name), "--out", str(converted), "--dtype", "fp16",
+                  "--arch", "mel_band" if mel else "bs"],
+                 cwd=scratch, env=env, stop=stop, label=f"{model_label} FP16 conversion")
+            if not _pinned_asset_ready(converted, expected):
+                raise RuntimeError(f"The converted {model_label} model did not match the verified checkpoint.")
             _check_cancel(stop)
             converted.replace(model)
 
@@ -1190,8 +1305,25 @@ class Engines:
             self._install_ace(device, report, stop)
         elif engine == SEPARATION_ENGINE:
             self._install_roformer(device, report, stop)
+        elif engine == vocal_split.ENGINE:
+            vocal_split.install(self.runtime, self.models, report, stop, self._base_env())
+        elif engine == pitch_shift.ENGINE:
+            pitch_shift.install(self.runtime, self.models, report, stop, self._base_env())
         elif engine == FRCRN_ENGINE:
             self._install_frcrn(report, stop)
+        elif engine in (CLEANUP_ENGINE, DEREVERB_ENGINE, ENHANCEMENT_ENGINE, DEFAULT_RESTORATION):
+            from . import mossformer
+            if engine in (CLEANUP_ENGINE, DEREVERB_ENGINE):
+                self._install_roformer_tool("cpu", report, stop)
+                if _roformer_release("vulkan"):
+                    try:
+                        self._install_roformer_tool("vulkan", report, stop)
+                    except RuntimeError:
+                        report("setup", None, "Vulkan is unavailable. Vocal cleanup will use CPU.")
+                self._prepare_roformer_model(report, stop, mel=True)
+            if engine != DEREVERB_ENGINE:
+                mossformer.install(self.runtime, self.models, "sr" if engine == DEFAULT_RESTORATION else "se",
+                                   report, stop, self._base_env())
         elif engine in RESTORATION_ENGINES:
             module = self._restoration_module(engine)
             module.install(**self._restoration_options(stop, report))
@@ -1217,6 +1349,13 @@ class Engines:
         _check_cancel(stop)
         self._remember(engine, device)
         report("setup", 100, f"{STAGES[engine]} is ready on {device.upper()}.")
+
+    def shift_pitch(self, source, reference, target, settings, report, stop):
+        return pitch_shift.run(self.runtime, self.models, source, reference, target, settings, report, stop,
+                               self._base_env())
+
+    def analyze_singers(self, source, target, options, report, stop):
+        return vocal_split.analyze(self.runtime, self.models, source, target, options, report, stop, self._base_env())
 
     def _require(self, engine: str, device: str) -> None:
         status = next(item for item in self.catalog() if item["id"] == engine)
@@ -1314,7 +1453,7 @@ class Engines:
                 if (mix.samplerate, mix.channels) != (48000, 2) or mix.frames <= 0:
                     raise RuntimeError("BS-RoFormer needs a valid 48 kHz stereo mix.")
                 source_frames = mix.frames
-                report("separation", 0, "Preparing the mix for BS-RoFormer.")
+                report("separation", 0, "Preparing the mix for vocal separation.")
                 with sf.SoundFile(input_path, "w", 44100, 2, subtype="FLOAT") as model_input:
                     for block in _resample_blocks(mix, 44100, stop):
                         model_input.write(block)
@@ -1349,7 +1488,8 @@ class Engines:
         report("separation", 100, "The vocal and backing stems are ready.")
         return vocal_out, backing_out
 
-    def _run_roformer(self, device: str, source: Path, target: Path, report: Report, stop: threading.Event) -> None:
+    def _run_roformer(self, device: str, source: Path, target: Path, report: Report, stop: threading.Event,
+                      *, mel=False) -> None:
         tool = self._roformer_tool(device)
         env = self._base_env()
         env.pop("BSR_FORCE_CPU", None)
@@ -1367,14 +1507,80 @@ class Engines:
                 raise RuntimeError("BS-RoFormer could not select a Vulkan device.")
             matched = re.search(r"\]\s*(\d{1,3})\s*%", line)
             if matched:
-                report("separation", min(99, int(matched[1])), "Separating vocals with BS-RoFormer.")
+                if mel:
+                    report("cleanup", min(99, int(matched[1])), "Removing stereo reverb.")
+                else:
+                    report("separation", min(99, int(matched[1])), "Separating vocals from the backing.")
 
         # ASCII filenames avoid passing the user's profile name through the native CLI's argv.
-        model = os.path.relpath(self._roformer_model(), source.parent)
+        weights = self._mel_model() if mel else self._roformer_model()
+        try:
+            model = os.path.relpath(weights, source.parent)
+        except ValueError:
+            model = str(weights)
         _run([str(tool), model, source.name, target.name, "--chunk-size", "352800", "--overlap", "2"],
              cwd=source.parent, env=env, stop=stop, label=f"BS-RoFormer {device.upper()} vocal separation", observe=observe)
 
-    def clean_vocal(self, source: Path, target: Path, report: Report, stop: threading.Event) -> None:
+    def dereverb_vocal(self, source: Path, target: Path, report: Report, stop: threading.Event) -> None:
+        import numpy as np
+        import soundfile as sf
+
+        self._require(DEREVERB_ENGINE, "cpu")
+        target = target.resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="mossformer-cleanup-", dir=target.parent) as directory:
+            work = Path(directory)
+            native, dry, guide = (work / name for name in ("input.wav", "dry.wav", "guide.wav"))
+            with sf.SoundFile(source) as vocal:
+                if (vocal.samplerate, vocal.channels) != (48000, 2):
+                    raise RuntimeError("Vocal cleanup needs a 48 kHz stereo track.")
+                frames = vocal.frames
+                with sf.SoundFile(native, "w", 44100, 2, subtype="FLOAT") as writer:
+                    for block in _resample_blocks(vocal, 44100, stop):
+                        writer.write(block)
+                    native_frames = writer.frames
+            report("cleanup", 0, "Removing stereo reverb.")
+            device = "vulkan" if self._roformer_tool_ready("vulkan") else "cpu"
+            try:
+                self._run_roformer(device, native, dry, report, stop, mel=True)
+            except (RuntimeError, ValueError):
+                if device != "vulkan":
+                    raise
+                _check_cancel(stop)
+                dry.unlink(missing_ok=True)
+                report("cleanup", None, "Retrying stereo de-reverb on CPU.")
+                self._run_roformer("cpu", native, dry, report, stop, mel=True)
+            with sf.SoundFile(_checked_wav(dry)) as vocal:
+                if (vocal.samplerate, vocal.channels, vocal.frames) != (44100, 2, native_frames):
+                    raise RuntimeError("Stereo de-reverb did not preserve the vocal timing.")
+                with sf.SoundFile(guide, "w", 48000, 2, subtype="FLOAT") as writer:
+                    pending = frames
+                    peak = 0.
+                    for block in _resample_blocks(vocal, 48000, stop):
+                        piece = block[:pending]
+                        if len(piece):
+                            peak = max(peak, float(np.abs(piece).max()))
+                            writer.write(piece)
+                            pending -= len(piece)
+                    if pending > 1:
+                        raise RuntimeError("Stereo de-reverb did not match the original vocal length.")
+                    if pending:
+                        writer.write([[0.0, 0.0]])
+
+            gain = min(1., .98 / max(peak, .001))
+            with sf.SoundFile(target, "w", 48000, 2, subtype="PCM_16") as writer:
+                for block in sf.blocks(guide, blocksize=48000 * 8, dtype="float32", always_2d=True):
+                    _check_cancel(stop)
+                    writer.write(block * gain)
+        report("cleanup", 100, "Stereo de-reverb is ready.")
+
+    def enhance_vocal(self, source: Path, target: Path, report: Report, stop: threading.Event) -> None:
+        from . import mossformer
+
+        self._require(ENHANCEMENT_ENGINE, "cpu")
+        mossformer.run_worker(self.runtime, self.models, "se", source, target, report, stop, self._base_env())
+
+    def _clean_frcrn_legacy(self, source: Path, target: Path, report: Report, stop: threading.Event) -> None:
         self._require(FRCRN_ENGINE, "cpu")
         with wave.open(str(source), "rb") as guide:
             if (guide.getframerate(), guide.getnchannels(), guide.getsampwidth()) != (48000, 2, 2):
@@ -1406,6 +1612,11 @@ class Engines:
         report("cleanup", 100, "Cleaned vocal is ready")
 
     def restore_vocal(self, engine: str, source: Path, target: Path, report: Report, stop: threading.Event) -> None:
+        if engine == DEFAULT_RESTORATION:
+            from . import mossformer
+            self._require(engine, "cpu")
+            mossformer.run_worker(self.runtime, self.models, "sr", source, target, report, stop, self._base_env())
+            return
         module = self._restoration_module(engine)
         self._require(engine, "cpu")
         module.restore(source, target, **self._restoration_options(stop, report))
@@ -1428,16 +1639,18 @@ class Engines:
         section = 0
         last_step = 0
 
-        def observe(line: str) -> None:
+        def observe(line: str) -> bool:
             nonlocal section, last_step
             match = re.search(r"\|\s*(\d{1,3})/(\d{1,3})\s*\[", line)
             if not match:
-                return
+                return False
             current, total = int(match[1]), int(match[2])
+            advanced = section == 0 or current != last_step
             if current < last_step or section == 0:
                 section += 1
             last_step = current
             report("conversion", None, f"Converting section {section} · {current} of {total} processing steps")
+            return advanced
 
         with tempfile.TemporaryDirectory(prefix="voice-convert-", dir=target.parent) as scratch:
             directory = Path(scratch)
@@ -1448,7 +1661,8 @@ class Engines:
                   "--auto-f0-adjust", "False", "--semi-tone-shift", str(semitone),
                   "--fp16", "True" if device == "cuda" else "False", "--checkpoint", str(model / SEED_CHECKPOINT),
                   "--config", str(model / SEED_CONFIG)], cwd=self._seed_dir(), env=self._python_env(engine, device),
-                 stop=stop, label="Seed-VC singing conversion", observe=observe)
+                 stop=stop, label="Seed-VC singing conversion", observe=observe,
+                 timeout=21600, progress_timeout=720)
             source_name = source.name.split(".", 1)[0]
             reference_name = reference.name.split(".", 1)[0]
             expected = directory / f"vc_{source_name}_{reference_name}_1.0_{steps}_0.7.wav"
@@ -1472,7 +1686,7 @@ class Engines:
         python = str(self._python(ACCENT_ENGINE, device))
         env = self._python_env(ACCENT_ENGINE, device)
         models = self.models / ACCENT_ENGINE
-        report("conversion", None, "Loading Seed-VC V2 accent and speech models")
+        report("conversion", None, "Loading the accent conversion tools")
 
         def observe(line: str) -> None:
             if line.startswith("Applying the Polish reference accent"):

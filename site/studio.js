@@ -1,14 +1,26 @@
-import { attachQueue, localizeRequestError, renderRestorationChoice, request } from './jobs.js';
+import { attachQueue, engineLabel, localizeRequestError, renderRestorationChoice, request } from './jobs.js';
+import { bindPitch } from './pitch.js';
+import { bindSingerReplacement } from './singer-replacement.js';
+import { gainControls } from './gain-controls.js';
+import { mixControls } from './mix-controls.js';
+import { preSwapPitchControls } from './pre-swap-pitch.js';
 import { bindQuickVideo } from './quick-video.js';
 import { applyStaticTranslations, getLanguage, getLanguagePreference, setLanguagePreference, t, LANGUAGES } from './locale.js';
 import {
-  ACCENT_ENGINE, CLEANUP_ENGINE, DEFAULT_REFERENCE_LIMIT, DEFAULT_RESTORATION, MIN_LONG_REFERENCE, SEPARATION_ENGINE,
+  DEFAULT_REFERENCE_LIMIT, DEFAULT_RESTORATION,
+  MIN_LONG_REFERENCE,
   preferredReference, restorationAvailable, restorationForTask, restorationOptions, supportsPolishAccent, tasks,
   workflowModels, workflowTask,
 } from './workflows.js';
 
 const byId = id => document.getElementById(id);
 const form = byId('render-form');
+const workspace = document.querySelector('.workspace');
+const renderMix = mixControls(byId('render-mix-controls'), {
+  setupPitch: () => queue.openSetup(true, 'pitch'), onPitchChange: updateForm,
+});
+const preSwapPitch = preSwapPitchControls(byId('pre-swap-controls'), 'pre-swap-pitch',
+  () => queue.openSetup(true, 'pitch'), updateForm);
 const tabs = [...document.querySelectorAll('[data-kind]')];
 const workflows = {
   music: {
@@ -18,26 +30,25 @@ const workflows = {
     title: 'vocalsHeading', description: 'vocalsDescription', action: 'generateVocals',
   },
   replace: {
-    title: 'replaceHeading', description: 'replaceDescription', action: 'replaceVocals',
+    title: 'split.workspace', description: 'split.workspaceHelp', action: 'replaceVocals',
   },
 };
-const engineNames = { 'ace-step': 'ACE-Step', [SEPARATION_ENGINE]: 'BS-RoFormer', [CLEANUP_ENGINE]: 'FRCRN',
-  'seed-vc': 'Seed-VC', [ACCENT_ENGINE]: 'Seed-VC V2',
-  ...Object.fromEntries(Object.entries(restorationOptions).map(([id, { name }]) => [id, name])) };
+const singerCount = byId('singer-count');
+for (let count = 1; count <= 12; count++) singerCount.add(new Option(count, count));
 const referenceSelect = byId('reference');
 const profileSelect = byId('profile');
 const vocalLanguage = byId('vocal-language');
 const accentConversion = byId('accent-conversion');
 const restorationSelect = byId('vocal-restoration');
-const vocalProcessing = byId('vocal-processing');
-const autoGain = byId('vocal-auto-gain');
-const gainRider = byId('vocal-gain-rider');
-const vocalDynamics = byId('vocal-dynamics');
+const stageToggles = [...document.querySelectorAll('[data-vocal-stage]')];
+const vocalStages = () => Object.fromEntries(stageToggles.map(toggle => [toggle.dataset.vocalStage, toggle.checked]));
+const vocalProcessing = gainControls(byId('vocal-processing'));
 const vocalLanguageKey = 'mymio.akustia.vocal-language';
 const uploaded = new WeakMap();
 const drafts = {
   music: { prompt: '', lyrics: '', duration: '30', seed: '' },
-  vocals: { prompt: '', lyrics: '', duration: '20', seed: '' },
+  vocals: { prompt: '', lyrics: '', duration: '20', seed: '', 'pre-swap-pitch': '0' },
+  replace: { 'pre-swap-pitch': '0' },
 };
 let catalog;
 let profileSignature;
@@ -111,6 +122,12 @@ function currentWork() {
       task, profile, generates: true, rights: profile,
     };
   }
+  const youtube = form.elements['source-type'].value === 'youtube';
+  const source = youtube ? undefined : byId('source-file').files[0];
+  if (form.elements['replace-style'].value === 'split') {
+    const task = byId('singer-isolated').checked ? 'split-isolated' : 'split-mix';
+    return { task, split: true, source, youtube, rights: true };
+  }
   const profile = form.elements['replace-style'].value === 'profile';
   const canSelectGuideLanguage = profile && supportsPolishAccent(catalog);
   const showAccent = canSelectGuideLanguage && replacementLanguage === 'pl';
@@ -124,22 +141,10 @@ function currentWork() {
     task: workflowTask(kind, profile, false, accent),
     canSelectGuideLanguage, showAccent, canEnableAccent, accent,
     profile,
-    source: byId('source-file').files[0],
+    source, youtube,
     replacement: profile ? undefined : byId('replacement-file').files[0],
     rights: true,
   };
-}
-
-function updateVocalProcessing(enabled) {
-  vocalProcessing.hidden = !enabled;
-  for (const input of [autoGain, gainRider, vocalDynamics]) input.disabled = !enabled || submitting;
-  for (const [group, active] of [
-    [byId('vocal-auto-gain-settings'), enabled && autoGain.checked],
-    [byId('vocal-gain-rider-settings'), enabled && gainRider.checked],
-  ]) {
-    group.hidden = !active;
-    for (const input of group.querySelectorAll('input')) input.disabled = !active || submitting;
-  }
 }
 
 function updateForm() {
@@ -149,14 +154,20 @@ function updateForm() {
   const makesSinging = current.generates && !current.instrumental;
   const availableLanguages = vocalLanguages();
   byId('music-choice').hidden = !isMusic;
-  byId('track-source').hidden = !isReplace;
+  const isSplit = Boolean(current.split);
+  byId('source-options').hidden = !isReplace;
+  byId('track-source').hidden = !isReplace || current.youtube;
+  byId('youtube-source').hidden = !isReplace || !current.youtube;
+  byId('singer-split').hidden = !isSplit;
+  byId('singer-clustering-field').hidden = singerCount.value !== '0';
   byId('voice-choice').hidden = isMusic;
+  byId('voice-choice-label').textContent = t(isReplace ? 'split.workspace' : 'vocalSource');
   byId('vocals-choices').hidden = kind !== 'vocals';
   byId('replace-choices').hidden = !isReplace;
   byId('profile-fields').hidden = !current.profile;
   if (current.profile) updateReferenceHelp();
   byId('guide-block').hidden = kind !== 'vocals' || !current.profile;
-  byId('replacement-block').hidden = !isReplace || current.profile;
+  byId('replacement-block').hidden = !isReplace || current.profile || isSplit;
   byId('prompt-field').hidden = !current.generates;
   byId('lyrics-field').hidden = !makesSinging;
   byId('vocal-language-field').hidden = !makesSinging && !current.canSelectGuideLanguage;
@@ -183,39 +194,53 @@ function updateForm() {
     if (accentLimitNote.textContent !== notice) accentLimitNote.textContent = notice;
   }
   const restoration = restorationForTask(current.task, vocalRestoration);
-  byId('vocal-restoration-field').hidden = !restoration;
-  restorationSelect.disabled = submitting;
-  if (restoration) {
+  byId('vocal-stages').hidden = !restoration;
+  for (const toggle of stageToggles) toggle.disabled = submitting;
+  byId('vocal-restoration-field').hidden = !vocalStages().restore;
+  restorationSelect.disabled = submitting || !vocalStages().restore;
+  if (restoration && vocalStages().restore) {
     renderRestorationChoice(restorationSelect, byId('vocal-restoration-help'), catalog, restoration);
   }
-  updateVocalProcessing(Boolean(restoration));
+  vocalProcessing.use({ enabled: Boolean(restoration) && !isSplit, busy: submitting,
+    modes: Boolean(catalog?.vocal_gain_modes) });
+  const pitchReady = Boolean(catalog?.engines?.['vocal-pitch']?.ready);
+  const canShiftGuide = Boolean(catalog?.pre_swap_pitch_available && current.profile && !current.split && !current.accent);
+  byId('pre-swap-settings').hidden = !canShiftGuide;
+  preSwapPitch.use({ enabled: canShiftGuide && !submitting, ready: pitchReady });
   byId('duration-field').hidden = !current.generates;
   byId('seed-settings').hidden = !current.generates;
-  byId('mix-settings').hidden = !isReplace;
-  byId('advanced').hidden = !isReplace && !current.generates;
+  const canMix = Boolean(catalog?.mix_remix_available) && !isMusic && !isSplit;
+  byId('mix-settings').hidden = !canMix;
+  renderMix.use({ enabled: canMix && !submitting, hasBacking: isReplace || current.generates,
+    ready: pitchReady });
+  byId('advanced').hidden = !current.generates;
   byId('rights-field').hidden = !current.rights;
   byId('prompt-label').textContent = t(isMusic ? 'describeTrack' : 'describePerformance');
   byId('prompt').placeholder = t(isMusic ? 'musicPlaceholder' : 'vocalsPlaceholder');
   byId('workflow-heading').textContent = t(workflows[kind].title);
   byId('workflow-description').textContent = t(workflows[kind].description);
 
-  const missing = catalog ? workflowModels(current.task, vocalRestoration).filter(id => !catalog.engines?.[id]?.ready) : [];
-  const names = missing.map(id => engineNames[id]);
+  const missing = catalog ? workflowModels(current.task, vocalRestoration, vocalStages())
+    .filter(id => !catalog.engines?.[id]?.ready) : [];
+  const names = missing.map(engineLabel);
   const audioToolsMissing = catalog?.ffmpeg_available === false;
-  const requirement = audioToolsMissing
+  const restartRequired = catalog?.restart_required === true;
+  const requirement = restartRequired ? t('queue.restartRequired') : audioToolsMissing
     ? t('missingAudioTools')
     : names.length ? t('enginesNeeded', { models: new Intl.ListFormat(getLanguage()).format(names) }) : '';
   byId('requirements').hidden = !requirement;
   byId('requirement-message').textContent = requirement;
-  byId('requirements').querySelector('button').hidden = !missing.length;
-  byId('render').disabled = submitting || !online || !catalog || audioToolsMissing || missing.length > 0;
-  const renderAction = current.accent ? 'applyPolishAccent' : workflows[kind].action;
+  byId('requirements').querySelector('button').hidden = restartRequired || !missing.length;
+  byId('render').disabled = submitting || !online || !catalog || restartRequired || audioToolsMissing ||
+    missing.length > 0 || preSwapPitch.needsSetup() || renderMix.needsPitch();
+  const renderAction = current.split ? 'split.title' : current.accent ? 'applyPolishAccent' : workflows[kind].action;
   byId('render').textContent = t(submitting ? 'preparingRender' : renderAction);
 }
 
-function selectWorkflow(next, focus = false) {
-  if (submitting || !Object.hasOwn(workflows, next)) return;
-  if (next !== kind) {
+function selectWorkspace(next, focus = false) {
+  const showRenders = next === 'renders';
+  if (!showRenders && next !== kind) {
+    if (submitting || !Object.hasOwn(workflows, next)) return;
     accentConversion.checked = false;
     if (drafts[kind]) {
       for (const id of Object.keys(drafts[kind])) drafts[kind][id] = byId(id).value;
@@ -233,7 +258,20 @@ function selectWorkflow(next, focus = false) {
     button.tabIndex = selected ? 0 : -1;
     if (selected && focus) button.focus();
   }
-  byId('workflow').setAttribute('aria-labelledby', 'tab-' + next);
+  byId('workflow').hidden = showRenders;
+  byId('renders-panel').hidden = !showRenders;
+  workspace.classList.toggle('render-workspace', showRenders);
+  const notices = byId('render-notices');
+  const noticeAnchor = byId(showRenders ? 'render-toolbar' : 'render-notice-announcement');
+  if (notices.parentElement !== noticeAnchor.parentElement) noticeAnchor.before(notices);
+  if (!showRenders) byId('workflow').setAttribute('aria-labelledby', 'tab-' + next);
+  const address = new URL(location.href);
+  if (showRenders) address.searchParams.set('view', 'renders');
+  else {
+    address.searchParams.delete('view');
+    address.searchParams.delete('job');
+  }
+  if (address.href !== location.href) history.replaceState(history.state, '', address);
   updateForm();
 }
 
@@ -360,19 +398,6 @@ async function upload(file) {
   return result.id;
 }
 
-function processingLevel(id, label, fallback) {
-  const input = byId(id);
-  if (!input.validity.valid) {
-    vocalProcessing.open = true;
-    input.focus();
-    const format = new Intl.NumberFormat(getLanguage());
-    throw new FormError('vocalProcessing.invalidLevel', {
-      setting: t(label), min: format.format(Number(input.min)), max: format.format(Number(input.max)),
-    });
-  }
-  return input.value === '' ? fallback : input.valueAsNumber;
-}
-
 function readJob(current) {
   const prompt = byId('prompt').value.trim();
   const lyrics = byId('lyrics').value.trim();
@@ -380,16 +405,42 @@ function readJob(current) {
   if (current.profile && (!profileSelect.value || !referenceSelect.value)) {
     throw new FormError('chooseVoice');
   }
-  if (kind === 'replace' && !current.source) throw new FormError('chooseOriginal');
-  if (kind === 'replace' && !current.profile && !current.replacement) throw new FormError('chooseReplacement');
+  if (kind === 'replace' && !current.source && !current.youtube) throw new FormError('chooseOriginal');
+  if (kind === 'replace' && !current.split && !current.profile && !current.replacement) throw new FormError('chooseReplacement');
   if (current.rights && !allow) throw new FormError('confirmRights');
   for (const file of [current.source, current.replacement].filter(Boolean)) {
     if (catalog.upload_limit > 0 && file.size > catalog.upload_limit) {
       throw new FormError('fileLimit', { file: file.name, size: formatBytes(catalog.upload_limit) });
     }
   }
-  const body = { kind };
+  const body = { kind: current.split ? 'split' : kind };
+  if (current.youtube) {
+    const url = byId('youtube-url').value.trim();
+    const start = byId('youtube-start');
+    const end = byId('youtube-end');
+    if (!url) throw new FormError('split.needUrl');
+    if (!start.validity.valid || !end.validity.valid ||
+        (start.value && end.value && !(end.valueAsNumber - start.valueAsNumber >= 0.3 &&
+                                       end.valueAsNumber - start.valueAsNumber <= 360))) {
+      throw new FormError('split.invalidRange');
+    }
+    body.youtube = { url };
+    if (start.value) body.youtube.start = start.valueAsNumber;
+    if (end.value) body.youtube.end = end.valueAsNumber;
+  }
   if (current.rights) body.rights_confirmed = allow;
+  if (current.split) {
+    const minimum = byId('singer-min-turn');
+    if (!minimum.validity.valid) throw new FormError('split.invalidTurn');
+    body.singer_split = {
+      singers: Number(singerCount.value),
+      isolated: byId('singer-isolated').checked,
+      clustering: byId('singer-clustering').value,
+      step: Number(byId('singer-step').value),
+      smooth: byId('singer-smooth').checked,
+      min_turn: minimum.value === '' ? 0.15 : minimum.valueAsNumber,
+    };
+  }
   if (kind === 'vocals' || kind === 'replace') body.voice = current.profile ? 'profile' : 'designed';
   if (current.profile) {
     body.profile_id = profileSelect.value;
@@ -398,14 +449,8 @@ function readJob(current) {
   const restoration = restorationForTask(current.task, vocalRestoration);
   if (restoration) {
     body.vocal_restoration = restoration;
-    body.vocal_processing = {
-      auto_gain: autoGain.checked,
-      auto_gain_lufs: autoGain.checked ? processingLevel('vocal-auto-gain-lufs', 'vocalProcessing.loudness', -18) : -18,
-      gain_rider: gainRider.checked,
-      rider_target_dbfs: gainRider.checked ? processingLevel('vocal-rider-target-dbfs', 'vocalProcessing.riderTarget', null) : null,
-      rider_range_db: gainRider.checked ? processingLevel('vocal-rider-range-db', 'vocalProcessing.riderRange', 4) : 4,
-      dynamics: vocalDynamics.checked,
-    };
+    body.vocal_stages = vocalStages();
+    if (!current.split) body.vocal_processing = vocalProcessing.read();
   }
   if (current.accent) {
     body.language = 'pl';
@@ -429,19 +474,16 @@ function readJob(current) {
       body.seed = byId('seed').valueAsNumber;
     }
   }
-  if (kind === 'replace') {
-    for (const [input, field] of [['vocal-gain', 'vocal_gain_db'], ['backing-gain', 'backing_gain_db']]) {
-      const value = byId(input);
-      if (!value.validity.valid) throw new FormError('mixRange');
-      body[field] = value.value === '' ? 0 : value.valueAsNumber;
-    }
-  }
+  if (!byId('mix-settings').hidden) Object.assign(body, renderMix.read());
+  const shift = preSwapPitch.read();
+  if (shift !== undefined) body.pre_swap_pitch = shift;
   return body;
 }
 
 form.addEventListener('submit', async event => {
   event.preventDefault();
   if (submitting || !catalog || byId('render').disabled) return;
+  if (!preSwapPitch.reportValidity() || !renderMix.reportValidity()) return;
   const current = currentWork();
   let body;
   try {
@@ -459,7 +501,7 @@ form.addEventListener('submit', async event => {
     if (current.replacement) body.replacement_id = await upload(current.replacement);
     submittingJob = true;
     await request('/jobs', { method: 'POST', body });
-    status('queuedRender');
+    status('');
     await queue.refresh();
   } catch (error) {
     if (submittingJob && error.status === 404 && (current.source || current.replacement)) {
@@ -476,15 +518,16 @@ form.addEventListener('submit', async event => {
 });
 
 for (const button of tabs) {
-  button.addEventListener('click', () => selectWorkflow(button.dataset.kind));
+  button.addEventListener('click', () => selectWorkspace(button.dataset.kind));
   button.addEventListener('keydown', event => {
     const index = tabs.indexOf(button);
     const keys = { ArrowLeft: (index + tabs.length - 1) % tabs.length, ArrowRight: (index + 1) % tabs.length, Home: 0, End: tabs.length - 1 };
     if (!Object.hasOwn(keys, event.key)) return;
     event.preventDefault();
-    selectWorkflow(tabs[keys[event.key]].dataset.kind, true);
+    selectWorkspace(tabs[keys[event.key]].dataset.kind, true);
   });
 }
+byId('empty-jobs-create').addEventListener('click', () => selectWorkspace(kind, true));
 for (const input of form.querySelectorAll('input[type="radio"]')) {
   input.addEventListener('change', () => {
     accentConversion.checked = false;
@@ -524,7 +567,7 @@ function selectVocalRestoration(selection) {
   updateForm();
 }
 restorationSelect.addEventListener('change', () => selectVocalRestoration(restorationSelect.value));
-for (const toggle of [autoGain, gainRider]) toggle.addEventListener('change', updateForm);
+for (const toggle of stageToggles) toggle.addEventListener('change', updateForm);
 filePreview('guide-file', 'guide-player');
 filePreview('source-file', 'source-player');
 filePreview('replacement-file', 'replacement-player');
@@ -533,9 +576,26 @@ document.addEventListener('play', event => {
   for (const player of document.querySelectorAll('audio')) if (player !== event.target) player.pause();
 }, true);
 
-const openQuickVideo = bindQuickVideo(upload, () => queue.refresh());
-const queue = attachQueue(updateCatalog, () => currentWork().task, () => vocalRestoration, selectVocalRestoration, openQuickVideo);
+const openQuickVideo = bindQuickVideo(upload, job => queue.followVideo(job), {
+  loadMixes({ q, before } = {}) {
+    const params = new URLSearchParams();
+    if (q) params.set('q', q);
+    if (before) params.set('before', before);
+    return request('/video-sources' + (params.size ? '?' + params : ''));
+  },
+  motionAvailable: () => Boolean(catalog?.quick_video_motion),
+  reactiveAvailable: () => Boolean(catalog?.quick_video_reactive),
+  availablePalettes: () => catalog?.quick_video_palette_options,
+  lyricsAvailable: () => Boolean(catalog?.lyric_video_available),
+});
+const openPitch = bindPitch(() => catalog, upload, () => queue.refresh(), () => queue.openSetup(true, 'pitch'));
+const openSingerReplacement = bindSingerReplacement(() => catalog,
+  () => queue.refresh(), () => queue.openSetup(true, 'split-replace'), () => queue.openSetup(true, 'pitch'));
+const queue = attachQueue(updateCatalog, () => currentWork().task, () => vocalRestoration,
+  selectVocalRestoration, openQuickVideo, vocalStages, openSingerReplacement, openPitch,
+  () => selectWorkspace('renders'));
 const guide = byId('workflow-guide');
+for (const input of [singerCount, byId('singer-isolated')]) input.addEventListener('change', updateForm);
 
 function renderGuide() {
   const { task: taskId } = currentWork();
@@ -545,9 +605,9 @@ function renderGuide() {
   byId('guide-process').textContent = t('guide.process.' + task.process);
   const restoration = restorationForTask(taskId, vocalRestoration);
   const restorationNote = byId('guide-restoration');
-  restorationNote.hidden = !restoration;
+  restorationNote.hidden = !restoration || !vocalStages().restore;
   restorationNote.textContent = restoration
-    ? t('restoration.beforeConversion', { model: restorationOptions[restoration].name }) : '';
+    ? t('restoration.job', { model: engineLabel(restoration) }) : '';
   byId('guide-output').textContent = t('guide.output.' + task.output);
 }
 
@@ -579,4 +639,5 @@ window.addEventListener('languagechange', () => {
   if (getLanguagePreference() === 'auto') localizeWorkspace();
 });
 localizeWorkspace();
+if (new URL(location.href).searchParams.get('view') === 'renders') selectWorkspace('renders');
 void queue.refresh();

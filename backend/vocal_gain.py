@@ -20,6 +20,7 @@ MAX_AUTO_BOOST = 12.0
 _NUMBER = r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?"
 _TIMESTAMP = re.compile(rf"\bpts_time:({_NUMBER})")
 _SHORT_TERM = re.compile(rf"\blavfi\.r128\.S=({_NUMBER})")
+_INTEGRATED = re.compile(rf"\bI:\s*({_NUMBER})\s+LUFS")
 _TRUE_PEAK = re.compile(rf"\bPeak:\s*({_NUMBER})\s+dBFS")
 
 
@@ -50,14 +51,14 @@ def _meter(app, source: Path, stop: Event, *, short_term: bool) -> str:
 
 
 def _levels(app, source: Path, stop: Event, raw: str | None = None) -> dict:
-    measured = app._vocal_levels(source, stop)
-    if measured:
-        return measured
-    # Akustia omits LUFS for near-silence. A sparse transient can still have a
-    # true peak, so keep the safety measurement even on an ungated clip.
     raw = raw if raw is not None else _meter(app, source, stop, short_term=False)
-    found = _TRUE_PEAK.search(raw.rsplit("Summary:", 1)[-1])
-    return {"true_peak_dbtp": float(found[1])} if found else {}
+    summary = raw.rsplit("Summary:", 1)[-1]
+    peak = _TRUE_PEAK.search(summary)
+    measured = {"true_peak_dbtp": float(peak[1])} if peak else {}
+    loudness = _INTEGRATED.search(summary)
+    if loudness and float(loudness[1]) > -65:
+        measured["lufs"] = float(loudness[1])
+    return measured
 
 
 def _sustained_loudness(log: str) -> float | None:
@@ -99,18 +100,23 @@ def _headroom(app, staged: Path, safe: Path, stop: Event) -> tuple[Path, dict, f
     return safe, levels, trim
 
 
-def apply_auto_gain(app, source: Path, target: Path, frames: int, target_lufs: float, stop: Event) -> dict:
-    """Match the sustained loud passage with a single gain for the whole guide."""
-    _check(stop)
-    _wav(source, frames)
-    if not isfinite(target_lufs):
-        raise ValueError("Enter a finite vocal loudness target in LUFS.")
+def _measure_loudness(app, source: Path, frames: int, stop: Event):
     log = _meter(app, source, stop, short_term=True) if frames >= 3 * RATE else None
     before = _levels(app, source, stop, log)
     sustained = _sustained_loudness(log) if log is not None else None
     measured = sustained if sustained is not None else before.get("lufs")
     method = "p95_short_term" if sustained is not None else "integrated" if measured is not None else "silence"
-    requested = target_lufs - measured if measured is not None else 0.0
+    return before, measured, method
+
+
+def apply_auto_gain(app, source: Path, target: Path, frames: int, target_lufs: float | None, stop: Event) -> dict:
+    """Match the sustained loud passage with a single gain for the whole guide."""
+    _check(stop)
+    _wav(source, frames)
+    if target_lufs is not None and not isfinite(target_lufs):
+        raise ValueError("Enter a finite vocal loudness target in LUFS.")
+    before, measured, method = _measure_loudness(app, source, frames, stop)
+    requested = target_lufs - measured if target_lufs is not None and measured is not None else 0.0
     gain = min(MAX_AUTO_BOOST, requested)
     peak = before.get("true_peak_dbtp")
     peak_limited = peak is not None and peak + gain > PEAK_CEILING - PEAK_MARGIN
@@ -159,14 +165,36 @@ def _linked_rms(source: Path, frames: int, stop: Event):
     return 10.0 * np.log10(np.maximum(power, 1e-16))
 
 
-def _rider_curve(levels, target_dbfs: float | None, range_db: float, stop: Event):
+def _active_rms(levels):
     import numpy as np
 
     voiced = levels[levels > -65.0]
     gate = max(-60.0, float(np.percentile(voiced, 95)) - 24.0, float(voiced.max()) - 34.0) if voiced.size else -60.0
-    active = levels[levels > gate]
+    return levels[levels > gate], gate
+
+
+def analyze_vocal_gain(app, source: Path, frames: int, stop: Event, *, auto_gain: bool, gain_rider: bool) -> dict:
+    """Use the unprocessed take as a level reference for the pre-swap processors."""
+    import numpy as np
+
+    _check(stop)
+    _wav(source, frames)
+    settings = {}
+    if auto_gain:
+        _, settings["auto_gain_lufs"], _ = _measure_loudness(app, source, frames, stop)
+    if gain_rider:
+        active, _ = _active_rms(_linked_rms(source, frames, stop))
+        settings["rider_target_dbfs"] = float(np.median(active)) if active.size else None
+        settings["rider_range_db"] = float(np.clip(np.ptp(np.percentile(active, [10, 90])) / 2, 3, 6)) if active.size else 0.0
+    return settings
+
+
+def _rider_curve(levels, target_dbfs: float | None, range_db: float, stop: Event):
+    import numpy as np
+
+    active, gate = _active_rms(levels)
     typical = float(np.median(active)) if active.size else None
-    target = float(np.clip(typical, -18.0, -12.0)) if target_dbfs is None and typical is not None else target_dbfs
+    target = float(np.clip(typical, -18.0, -12.0)) if target_dbfs is None and typical is not None and range_db else target_dbfs
     result = np.zeros_like(levels)
     if target is None or range_db == 0:
         return result, target, typical, gate

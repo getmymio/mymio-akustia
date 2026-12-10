@@ -5,6 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Akustia · Mymio Live</title>
   <link rel="stylesheet" href="./studio.css">
+  <link rel="stylesheet" href="./render-queue.css">
+  <link rel="stylesheet" href="./results.css">
+  <link rel="stylesheet" href="./quick-video.css">
+  <link rel="stylesheet" href="./quick-video-lyrics.css">
   <script type="module" src="./studio.js"></script>
 </head>
 <body>
@@ -37,11 +41,14 @@
     </header>
 
     <div class="work-grid">
-      <section class="composer" aria-label="Create audio" data-i18n-aria="createAudio">
+      <section class="composer" aria-label="Audio workflow" data-i18n-aria="audioWorkflow">
         <div class="tabs" role="tablist" aria-label="Audio workflow" data-i18n-aria="audioWorkflow">
           <button type="button" id="tab-music" role="tab" aria-controls="workflow" aria-selected="true" data-kind="music" data-i18n="createMusic">Create music</button>
           <button type="button" id="tab-vocals" role="tab" aria-controls="workflow" aria-selected="false" tabindex="-1" data-kind="vocals" data-i18n="createVocals">Create vocals</button>
-          <button type="button" id="tab-replace" role="tab" aria-controls="workflow" aria-selected="false" tabindex="-1" data-kind="replace" data-i18n="replaceVocals">Replace vocals</button>
+          <button type="button" id="tab-replace" role="tab" aria-controls="workflow" aria-selected="false" tabindex="-1" data-kind="replace" data-i18n="split.workspace">Replace or split vocals</button>
+          <button type="button" id="tab-renders" role="tab" aria-controls="renders-panel" aria-selected="false" tabindex="-1" data-kind="renders">
+            <span data-i18n="queue.workspace">Render queue</span><span id="renders-count" class="render-count" aria-hidden="true" hidden></span>
+          </button>
         </div>
         <div id="workflow" role="tabpanel" aria-labelledby="tab-music" class="workflow">
           <header class="composer-header">
@@ -58,6 +65,25 @@
               </div>
             </fieldset>
 
+            <fieldset id="source-options" class="compact" hidden>
+              <legend data-i18n="split.source">Original audio</legend>
+              <div class="choice-set">
+                <label><input type="radio" name="source-type" value="file" checked><span data-i18n="split.file">Audio file</span></label>
+                <label><input type="radio" name="source-type" value="youtube"><span data-i18n="split.youtube">YouTube link</span></label>
+              </div>
+            </fieldset>
+            <div id="youtube-source" class="file-block" hidden>
+              <label for="youtube-url" data-i18n="split.youtube">YouTube link</label>
+              <input type="url" id="youtube-url" placeholder="https://www.youtube.com/watch?v=…">
+              <details class="advanced">
+                <summary data-i18n="split.range">Choose an excerpt</summary>
+                <div class="field-grid">
+                  <label><span data-i18n="split.start">Start (seconds)</span><input id="youtube-start" type="number" min="0" step="any"></label>
+                  <label><span data-i18n="split.end">End (seconds)</span><input id="youtube-end" type="number" min="0.3" step="any"></label>
+                </div>
+                <p class="input-note" data-i18n="split.rangeHelp">Leave blank to start at the link’s timestamp and use up to the next 6 minutes.</p>
+              </details>
+            </div>
             <div id="track-source" class="file-block" hidden>
               <label class="input-label" for="source-file" data-i18n="originalTrack">Original track</label>
               <input id="source-file" type="file" aria-describedby="source-limit" accept="audio/*,.wav,.mp3,.m4a,.flac,.aiff,.ogg,.opus">
@@ -66,7 +92,7 @@
             </div>
 
             <fieldset id="voice-choice" class="compact" hidden>
-              <legend data-i18n="vocalSource">Vocal source</legend>
+              <legend id="voice-choice-label" data-i18n="vocalSource">Vocal source</legend>
               <div class="choice-set" id="vocals-choices">
                 <label><input type="radio" name="vocal-style" value="designed" checked><span data-i18n="designedVoice">Designed voice</span></label>
                 <label><input type="radio" name="vocal-style" value="profile"><span data-i18n="myVoices">My Voices</span></label>
@@ -74,8 +100,35 @@
               <div class="choice-set" id="replace-choices" hidden>
                 <label><input type="radio" name="replace-style" value="profile" checked><span data-i18n="myVoices">My Voices</span></label>
                 <label><input type="radio" name="replace-style" value="file"><span data-i18n="newVocalFile">New vocal file</span></label>
+                <label><input type="radio" name="replace-style" value="split"><span data-i18n="split.first">Split singers first</span></label>
               </div>
             </fieldset>
+
+            <section id="singer-split" class="file-block" hidden>
+              <label class="check"><input id="singer-isolated" type="checkbox"><span data-i18n="split.isolated">This file already contains isolated vocals</span></label>
+              <label for="singer-count"><span data-i18n="split.count">Expected singers</span></label>
+              <select id="singer-count" aria-describedby="singer-count-help"><option value="0" data-i18n="split.auto">Auto-detect</option></select>
+              <p id="singer-count-help" class="input-note" data-i18n="split.countHelp">If you know how many singers there are, enter the count to guide the split.</p>
+              <p class="input-note" data-i18n="split.overlap">Overlapping or unassigned vocals go into a separate track. Singing voices may be misidentified, so listen before using the stems.</p>
+              <p class="input-note" data-i18n="split.license">Singer analysis is available for non-commercial use.</p>
+              <details id="singer-analysis" class="advanced">
+                <summary data-i18n="split.advanced">Analysis settings</summary>
+                <label id="singer-clustering-field"><span data-i18n="split.grouping">Grouping</span>
+                  <select aria-describedby="singer-grouping-help" id="singer-clustering"><option value="adaptive" data-i18n="split.adaptive">Adaptive</option><option value="hierarchical" data-i18n="split.hierarchical">Hierarchical</option></select>
+                  <span class="input-note" id="singer-grouping-help" data-i18n="split.groupingHelp"></span>
+                </label>
+                <label><span data-i18n="split.scan">Scan detail</span>
+                  <select aria-describedby="singer-scan-help" id="singer-step"><option value="0.1" data-i18n="split.detailed">Detailed</option><option value="0.25" data-i18n="split.balanced">Balanced</option><option value="0.5" data-i18n="split.fast">Fast</option></select>
+                  <span class="input-note" id="singer-scan-help" data-i18n="split.scanHelp"></span>
+                </label>
+                <label class="check"><input aria-describedby="singer-smooth-help" id="singer-smooth" type="checkbox" checked><span data-i18n="split.smooth">Smooth rapid changes</span></label>
+                <p class="input-note" id="singer-smooth-help" data-i18n="split.smoothHelp"></p>
+                <label><span data-i18n="split.minTurn">Minimum vocal segment (seconds)</span>
+                  <input id="singer-min-turn" aria-describedby="singer-min-help" type="number" min="0" max="1" step="0.05" value="0.15">
+                  <span class="input-note" id="singer-min-help" data-i18n="split.minHelp"></span>
+                </label>
+              </details>
+            </section>
 
             <div id="profile-fields" hidden>
               <div class="field-grid">
@@ -127,59 +180,42 @@
               </select>
               <span id="vocal-language-help" class="input-note" data-i18n="vocalLanguageHelp">Applies to generated lyrics and the sung performance.</span>
             </label>
-            <div id="accent-option" hidden>
+            <details id="accent-option" class="advanced" hidden>
+              <summary data-i18n="accentOption">Polish accent preview (experimental)</summary>
               <label class="confirmation">
                 <input id="accent-conversion" type="checkbox" aria-describedby="accent-help accent-requirement accent-limit">
-                <span data-i18n="accentOption">Use Polish accent conversion</span>
+                <span data-i18n="applyPolishAccent">Apply Polish accent</span>
               </label>
-              <p id="accent-help" class="input-note" data-i18n="accentHelp">Uses Seed-VC V2 for speech and spoken rap. Choose standard vocal replacement for singing.</p>
+              <p id="accent-help" class="input-note" data-i18n="accentHelp">Use this for a short spoken clip or spoken rap with a Polish reference voice.</p>
               <p id="accent-requirement" class="input-note" data-i18n="accentReference" hidden>Choose a reference take marked as Polish in My Voices.</p>
               <p id="accent-limit" class="input-note" hidden></p>
-            </div>
-            <label id="vocal-restoration-field" class="restoration-field" hidden>
-              <span data-i18n="restoration.label">Vocal restoration</span>
-              <select id="vocal-restoration" aria-describedby="vocal-restoration-help">
-                <option value="apollo" data-i18n="restoration.apollo">Apollo · Fast</option>
-                <option value="storm" data-i18n="restoration.storm">StoRM · Slow</option>
-              </select>
-              <span id="vocal-restoration-help" class="input-note" aria-live="polite"></span>
-            </label>
+            </details>
+            <details id="vocal-stages" class="advanced" hidden>
+              <summary data-i18n="vocalStages.title">Voice preparation</summary>
+              <p class="input-note" data-i18n="vocalStages.help">Turn steps on or off. Listen to each enabled step in the finished render.</p>
+              <div class="vocal-processing-stages">
+                <label class="check"><input type="checkbox" data-vocal-stage="high_pass" checked><span data-i18n="vocalStages.highPass">95 Hz high-pass</span></label>
+                <label class="check"><input type="checkbox" data-vocal-stage="dereverb" checked><span data-i18n="vocalStages.dereverb">Stereo de-reverb</span></label>
+                <label class="check"><input type="checkbox" data-vocal-stage="denoise" checked><span data-i18n="vocalStages.denoise">Noise reduction</span></label>
+                <label class="check"><input type="checkbox" data-vocal-stage="low_pass" checked><span data-i18n="vocalStages.lowPass">17 kHz low-pass</span></label>
+                <label class="check"><input type="checkbox" data-vocal-stage="restore" checked><span data-i18n="vocalStages.restore">Restore vocal detail</span></label>
+                <label id="vocal-restoration-field" class="restoration-field">
+                  <span data-i18n="restoration.label">Vocal restoration</span>
+                  <select id="vocal-restoration" aria-describedby="vocal-restoration-help">
+                    <option value="apollo" data-i18n="restoration.apollo">Fast</option>
+                    <option value="mossformer-sr" data-i18n="restoration.mossformer" selected>Balanced</option>
+                    <option value="storm" data-i18n="restoration.storm">Slow</option>
+                  </select>
+                  <span id="vocal-restoration-help" class="input-note" aria-live="polite"></span>
+                </label>
+              </div>
+            </details>
             <details id="vocal-processing" class="advanced" hidden>
               <summary data-i18n="vocalProcessing.label">Vocal level before conversion</summary>
-              <div class="vocal-processing-stages">
-                <div class="vocal-processing-stage">
-                  <label class="confirmation">
-                    <input id="vocal-auto-gain" type="checkbox" aria-describedby="vocal-auto-gain-help">
-                    <span data-i18n="vocalProcessing.autoGain">Auto-gain</span>
-                  </label>
-                  <p id="vocal-auto-gain-help" class="input-note" data-i18n="vocalProcessing.autoGainHelp">Sets the overall loudness of the restored vocal.</p>
-                  <label id="vocal-auto-gain-settings" hidden><span data-i18n="vocalProcessing.loudness">Target loudness</span>
-                    <span class="unit-input"><input id="vocal-auto-gain-lufs" type="number" min="-36" max="-12" step="any" value="-18"><span>LUFS</span></span>
-                  </label>
-                </div>
-                <div class="vocal-processing-stage">
-                  <label class="confirmation">
-                    <input id="vocal-gain-rider" type="checkbox" aria-describedby="vocal-gain-rider-help">
-                    <span data-i18n="vocalProcessing.rider">Vocal rider</span>
-                  </label>
-                  <p id="vocal-gain-rider-help" class="input-note" data-i18n="vocalProcessing.riderHelp">Raises quiet phrases and lowers loud ones. Leave the target blank to match the track.</p>
-                  <div id="vocal-gain-rider-settings" class="field-grid" hidden>
-                    <label><span data-i18n="vocalProcessing.riderTarget">Target phrase level</span>
-                      <span class="unit-input"><input id="vocal-rider-target-dbfs" type="number" min="-45" max="-9" step="any" placeholder="Automatic" data-i18n-placeholder="automatic"><span>dBFS</span></span>
-                    </label>
-                    <label><span data-i18n="vocalProcessing.riderRange">Maximum adjustment</span>
-                      <span class="unit-input"><input id="vocal-rider-range-db" type="number" min="3" max="6" step="any" value="4"><span>dB</span></span>
-                    </label>
-                  </div>
-                </div>
-                <div class="vocal-processing-stage">
-                  <label class="confirmation">
-                    <input id="vocal-dynamics" type="checkbox" aria-describedby="vocal-dynamics-help" checked>
-                    <span data-i18n="vocalProcessing.dynamics">Pre-swap dynamics</span>
-                  </label>
-                  <p id="vocal-dynamics-help" class="input-note" data-i18n="vocalProcessing.dynamicsHelp">Uses compression, de-essing and a limiter to tame peaks and sharp consonants.</p>
-                </div>
-              </div>
+            </details>
+            <details id="pre-swap-settings" class="advanced" hidden>
+              <summary data-i18n="mix.preSwapPitch">Pitch before voice replacement</summary>
+              <div id="pre-swap-controls"></div>
             </details>
             <div id="duration-field" class="duration-field">
               <label><span data-i18n="length">Length</span>
@@ -194,14 +230,10 @@
                   <input id="seed" type="number" min="0" max="2147483647" step="1" placeholder="Random" data-i18n-placeholder="random">
                 </label>
               </div>
-              <div id="mix-settings" class="field-grid" hidden>
-                <label><span data-i18n="vocalLevel">Vocal level</span>
-                  <span class="unit-input"><input id="vocal-gain" type="number" min="-30" max="12" step="1" value="0"><span>dB</span></span>
-                </label>
-                <label><span data-i18n="backingLevel">Backing level</span>
-                  <span class="unit-input"><input id="backing-gain" type="number" min="-30" max="12" step="1" value="0"><span>dB</span></span>
-                </label>
-              </div>
+            </details>
+            <details id="mix-settings" class="advanced mix-settings" hidden>
+              <summary data-i18n="mix.title">Final mix</summary>
+              <div id="render-mix-controls"></div>
             </details>
 
             <label id="rights-field" class="confirmation" hidden>
@@ -219,70 +251,792 @@
             </div>
           </form>
         </div>
+        <section id="renders-panel" class="renders" role="tabpanel" aria-labelledby="tab-renders" hidden>
+          <header class="renders-header">
+            <div>
+              <h2 id="renders-heading" data-i18n="queue.workspace">Render queue</h2>
+              <p data-i18n="queue.overview">Follow a song from its first render through retakes, voice changes, and final mixes.</p>
+            </div>
+            <div class="render-actions">
+              <button id="queue-new-render" class="button primary" type="button" data-i18n="renderQueue.newRender">New render</button>
+              <button id="refresh" class="button secondary" type="button" data-i18n="refresh">Refresh</button>
+              <button id="open-quick-video" class="button secondary" type="button" data-i18n="video.title" hidden>Quick Video</button>
+            </div>
+          </header>
+          <div id="queue-status" class="queue-status" role="status" hidden></div>
+          <div id="queue-action-status" class="queue-status" role="status" hidden></div>
+          <div id="render-toolbar" class="render-toolbar" hidden>
+            <div id="render-filters" class="render-filters" role="group" aria-label="Render filters" data-i18n-aria="renderQueue.filters">
+              <button type="button" data-render-filter="all" aria-pressed="true"><span data-i18n="queue.filter.all">All</span><span class="render-count"></span></button>
+              <button type="button" data-render-filter="active" aria-pressed="false"><span data-i18n="queue.filter.active">In progress</span><span class="render-count"></span></button>
+              <button type="button" data-render-filter="attention" aria-pressed="false"><span data-i18n="queue.filter.attention">Needs attention</span><span class="render-count"></span></button>
+              <button type="button" data-render-filter="finished" aria-pressed="false"><span data-i18n="queue.filter.finished">Finished</span><span class="render-count"></span></button>
+              <button type="button" data-render-filter="videos" aria-pressed="false"><span data-i18n="renderQueue.videos">Videos</span><span class="render-count"></span></button>
+            </div>
+            <div class="render-search-fields">
+              <label>
+                <span class="visually-hidden" data-i18n="renderQueue.search">Search renders</span>
+                <input id="render-search" type="search" placeholder="Song, version, or voice" data-i18n-placeholder="renderQueue.searchPlaceholder">
+              </label>
+              <label id="render-sort-field">
+                <span class="visually-hidden" data-i18n="renderQueue.sort">History order</span>
+                <select id="render-sort">
+                  <option value="newest" data-i18n="renderQueue.newest">Newest first</option>
+                  <option value="oldest" data-i18n="renderQueue.oldest">Oldest first</option>
+                </select>
+              </label>
+            </div>
+          </div>
+          <p id="render-search-status" class="visually-hidden" role="status"></p>
+          <div id="empty-jobs" class="empty-jobs" hidden>
+            <p id="empty-jobs-message"></p>
+            <button id="empty-jobs-create" class="button secondary" type="button" data-i18n="createAudio">Create audio</button>
+            <button id="render-clear-view" class="button secondary" type="button" data-i18n="renderQueue.clearView" hidden>Show all renders</button>
+          </div>
+          <div id="jobs" class="jobs"></div>
+          <div id="queue-page-actions" class="queue-page-actions" hidden>
+            <button id="queue-load-older" class="button secondary" type="button" data-i18n="renderQueue.loadOlder">Load older renders</button>
+          </div>
+        </section>
       </section>
-
-      <aside class="renders" aria-labelledby="renders-heading">
-        <div class="renders-header">
-          <h2 id="renders-heading" data-i18n="renders">Renders</h2>
-          <button id="refresh" class="text-button" type="button" data-i18n="refresh">Refresh</button>
-        </div>
-        <button id="open-quick-video" class="button" type="button" data-i18n="video.title" hidden>Quick Video</button>
-        <div id="queue-status" class="queue-status" role="status" hidden></div>
-        <p id="empty-jobs" class="empty-jobs" data-i18n="emptyJobs">Finished audio and active jobs appear here.</p>
-        <div id="jobs" class="jobs"></div>
-      </aside>
     </div>
   </main>
 
+  <div id="render-notices" class="render-notices" aria-label="Render notifications" data-i18n-aria="queue.notifications" role="region" hidden></div>
+  <p id="render-notice-announcement" class="visually-hidden" role="status"></p>
+
   <dialog id="quick-video-dialog" aria-labelledby="quick-video-title">
+    <header class="dialog-header video-header">
+      <div>
+        <h2 id="quick-video-title" data-i18n="video.title">Quick Video</h2>
+        <p data-i18n="video.intro">Turn a track and your artwork into an MP4.</p>
+      </div>
+      <button class="button secondary" type="button" id="close-quick-video" data-i18n="video.close">Close</button>
+    </header>
+    <form id="quick-video-form" novalidate>
+      <div class="video-workstation">
+        <div class="video-settings">
+          <section class="video-section" aria-labelledby="video-audio-heading">
+            <h3 id="video-audio-heading" data-i18n="video.audioHeading">Soundtrack</h3>
+            <label class="video-source-kind"><span class="visually-hidden" data-i18n="video.sourceKind">Audio source</span>
+              <select id="video-source-kind">
+                <option value="mix" data-i18n="video.finishedMix">Finished mix</option>
+                <option value="file" data-i18n="video.uploadAudio">Audio file</option>
+              </select>
+            </label>
+            <div id="video-mix-field">
+              <p id="video-source-label" class="video-selected-source" hidden></p>
+              <details id="video-mix-browser" open>
+                <summary data-i18n="video.browseMixes">Browse finished mixes</summary>
+                <label><span class="visually-hidden" data-i18n="video.searchMixes">Search finished mixes</span>
+                  <input id="video-mix-search" type="search" placeholder="Search finished mixes" data-i18n-placeholder="video.searchMixes" maxlength="120">
+                </label>
+                <p id="video-mix-status" class="input-note" role="status" hidden></p>
+                <ul id="video-mix-list" class="video-mix-list"></ul>
+                <button id="video-load-mixes" class="text-button" type="button" data-i18n="video.loadMixes" hidden>Load more mixes</button>
+              </details>
+            </div>
+            <label id="video-file-field" hidden><span data-i18n="video.audio">Audio (MP3 or WAV)</span>
+              <input id="video-audio" type="file" accept=".mp3,.wav,audio/mpeg,audio/wav">
+            </label>
+            <div id="video-keep-vocal-field" hidden>
+              <label class="check">
+                <input id="video-keep-vocal" type="checkbox" aria-describedby="video-keep-vocal-help">
+                <span data-i18n="video.keepVocal">Time lyrics using the saved vocal</span>
+              </label>
+              <p id="video-keep-vocal-help" class="input-note"></p>
+            </div>
+            <audio id="video-audio-player" controls preload="none" data-i18n-aria="video.audition" hidden></audio>
+          </section>
+
+          <section id="video-artwork-settings" class="video-section" aria-labelledby="video-artwork-heading">
+            <h3 id="video-artwork-heading" data-i18n="video.artworkHeading">Artwork</h3>
+            <div class="video-artwork-controls">
+              <label class="video-file-picker">
+                <input id="video-images" class="visually-hidden" type="file" accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp" aria-describedby="video-image-count" multiple>
+                <span class="button secondary" data-i18n="video.addImages">Add images</span>
+              </label>
+              <p id="video-image-count" class="input-note"></p>
+            </div>
+            <ol id="video-image-order" class="video-image-order" hidden></ol>
+            <label id="video-transition-field" hidden><span data-i18n="video.transition">Between images</span>
+              <select id="video-transition">
+                <option value="cut" data-i18n="video.cut">Cut</option>
+                <option value="dissolve" data-i18n="video.dissolve">Dissolve</option>
+                <option value="wipe" data-i18n="video.wipe">Wipe</option>
+                <option value="slide" data-i18n="video.slide">Slide</option>
+                <option value="iris" data-i18n="video.iris">Iris reveal</option>
+                <option value="dip-black" data-video-motion-feature data-i18n="video.dipBlack">Dip to black</option>
+                <option value="push" data-video-motion-feature data-i18n="video.push">Push</option>
+                <option value="pixelate" data-video-motion-feature data-i18n="video.pixelate">Pixelate</option>
+              </select>
+            </label>
+          </section>
+
+          <section id="video-motion-settings" class="video-section" aria-labelledby="video-motion-heading" hidden>
+            <h3 id="video-motion-heading" data-i18n="video.motionHeading">Motion</h3>
+            <label><span data-i18n="video.motion">Animation</span>
+              <select id="video-motion" aria-describedby="video-motion-description">
+                <option value="none" data-i18n="video.still">Still image</option>
+                <option value="bounce" data-i18n="video.bounce">DVD-style bounce</option>
+                <option value="ken-burns" data-i18n="video.zoom">Slow zoom</option>
+                <option value="pan" data-i18n="video.pan">Pan across</option>
+                <option value="float" data-i18n="video.float">Floating artwork</option>
+                <option value="audio-reactive" id="video-motion-reactive-option" data-i18n="video.audioPulse" hidden disabled>Pulse with the music</option>
+              </select>
+            </label>
+            <p id="video-motion-description" class="input-note"></p>
+            <div class="video-motion-controls" id="video-motion-controls" hidden>
+              <label><span data-i18n="video.speed">Motion speed</span>
+                <select id="video-speed">
+                  <option value="slow" data-i18n="video.slow">Slow</option>
+                  <option value="normal" data-i18n="video.normal" selected>Normal</option>
+                  <option value="fast" data-i18n="video.fast">Fast</option>
+                </select>
+              </label>
+              <label id="video-size-field" hidden>
+                <span class="video-range-title"><span data-i18n="video.imageSize">Image size</span><output id="video-bounce-value" for="video-bounce-size">20%</output></span>
+                <input id="video-bounce-size" type="range" min="10" max="40" step="1" value="20">
+              </label>
+            </div>
+            <label id="video-audio-motion-field" hidden>
+              <span class="video-range-title">
+                <span data-i18n="video.pulseStrength">Pulse strength</span>
+                <output id="video-audio-motion-value" for="video-audio-motion-strength">45%</output>
+              </span>
+              <input id="video-audio-motion-strength" type="range" min="10" max="100" step="1" value="45">
+            </label>
+          </section>
+
+          <details id="video-visualizer-settings" class="video-section video-visualizer" hidden>
+            <summary data-i18n="video.visualizer">Audio visualizer</summary>
+            <div class="video-visualizer-fields">
+              <label>
+                <span data-i18n="video.visualizerStyle">Style</span>
+                <select id="video-visualizer-style">
+                  <option value="none" data-i18n="video.visualizerOff">Off</option>
+                  <option value="waveform" data-i18n="video.visualizerWaveform">Waveform line</option>
+                  <option value="bars" data-i18n="video.visualizerBars">Spectrum bars</option>
+                  <option value="circle" data-i18n="video.visualizerCircle">Waveform ring</option>
+                </select>
+              </label>
+              <div id="video-visualizer-options" class="video-visualizer-options" hidden>
+                <div class="video-motion-controls">
+                  <label>
+                    <span class="video-palette-title">
+                      <span data-i18n="video.visualizerPalette">Color palette</span>
+                      <span id="video-palette-swatch" class="video-palette-swatch" aria-hidden="true"></span>
+                    </span>
+                    <select id="video-visualizer-palette" aria-describedby="video-palette-help">
+                      <option value="ice" data-i18n="video.paletteIce">Glacier blue</option>
+                      <option value="sunset" data-i18n="video.paletteSunset">Sunset</option>
+                      <option value="mint" data-i18n="video.paletteMint">Mint</option>
+                      <option value="white" data-i18n="video.paletteWhite">Pearl white</option>
+                      <option value="spectrum" data-i18n="video.paletteSpectrum" data-video-expanded-palette hidden disabled>Spectrum</option>
+                      <option value="aurora" data-i18n="video.paletteAurora" data-video-expanded-palette hidden disabled>Aurora</option>
+                      <option value="ember" data-i18n="video.paletteEmber" data-video-expanded-palette hidden disabled>Ember</option>
+                    </select>
+                  </label>
+                  <label>
+                    <span data-i18n="video.visualizerPosition">Position</span>
+                    <select id="video-visualizer-position">
+                      <option value="lower" data-i18n="lyricVideo.lower">Lower</option>
+                      <option value="middle" data-i18n="lyricVideo.middle">Middle</option>
+                      <option value="upper" data-i18n="lyricVideo.upper">Upper</option>
+                    </select>
+                  </label>
+                </div>
+                <p id="video-palette-help" class="input-note" data-i18n="video.visualizerPaletteHelp">Quiet parts use muted colors. Louder peaks use brighter colors from the palette.</p>
+                <label class="check">
+                  <input id="video-background-only" type="checkbox">
+                  <span data-i18n="video.visualizerSolid">Use a solid background</span>
+                </label>
+                <label id="video-solid-background-field" class="video-colour" hidden>
+                  <span data-i18n="video.background">Background color</span>
+                  <input id="video-solid-background" type="color" value="#161616">
+                </label>
+              </div>
+            </div>
+          </details>
+
+          <details class="video-section video-layout">
+            <summary data-i18n="video.layoutSettings">Format and branding</summary>
+            <div class="video-motion-controls">
+              <label data-video-motion-feature><span data-i18n="video.aspect">Frame format</span>
+                <select id="video-aspect">
+                  <option value="landscape" data-i18n="video.landscape">Landscape (16:9)</option>
+                  <option value="portrait" data-i18n="video.portrait">Portrait (9:16)</option>
+                  <option value="square" data-i18n="video.square">Square (1:1)</option>
+                </select>
+              </label>
+              <label class="video-colour" id="video-artwork-background-field" data-video-motion-feature><span data-i18n="video.background">Background color</span>
+                <input id="video-background" type="color" value="#161616">
+              </label>
+              <label><span data-i18n="video.layout">Branding</span>
+                <select id="video-mode">
+                  <option value="cards" data-i18n="video.cards">Mymio splash cards</option>
+                  <option value="artwork" data-i18n="video.artwork">Artwork with a small Mymio label</option>
+                </select>
+              </label>
+              <label id="video-position-field" hidden><span data-i18n="video.position">Label position</span>
+                <select id="video-position">
+                  <option value="bottom-left" data-i18n="video.bottomLeft">Bottom left</option>
+                  <option value="bottom-right" data-i18n="video.bottomRight">Bottom right</option>
+                  <option value="top-left" data-i18n="video.topLeft">Top left</option>
+                  <option value="top-right" data-i18n="video.topRight">Top right</option>
+                </select>
+              </label>
+            </div>
+            <p id="video-cards-note" class="input-note" data-i18n="video.rule">Four cards at the start and the support card again at the end. Each holds for up to 5 seconds or 10% of the track, whichever is shorter.</p>
+          </details>
+
+          <details id="video-lyrics" class="video-section lyric-options" hidden>
+            <summary data-i18n="lyricVideo.title">Lyrics and karaoke</summary>
+            <label class="check">
+              <input id="video-lyrics-enabled" type="checkbox">
+              <span data-i18n="lyricVideo.include">Add lyrics to the video</span>
+            </label>
+            <div id="video-lyrics-fields" class="lyric-fields" hidden>
+              <label>
+                <span data-i18n="lyricVideo.paste">Paste lyrics (optional)</span>
+                <textarea id="video-lyrics-text" rows="4" maxlength="12000"
+                  aria-describedby="video-lyrics-paste-hint video-lyrics-help"></textarea>
+              </label>
+              <p id="video-lyrics-paste-hint" class="input-note" data-i18n="lyricVideo.pasteHint">Put each line on its own row. With this field empty, Akustia transcribes the saved isolated vocals.</p>
+              <p id="video-lyrics-help" class="input-note"></p>
+              <label id="video-lyrics-language-field">
+                <span data-i18n="lyricVideo.language">Singing language</span>
+                <select id="video-lyrics-language" data-language-options>
+                  <option value="auto" data-i18n="automatic">Automatic</option>
+                </select>
+              </label>
+              <div class="lyric-button-row">
+                <button id="video-lyrics-generate" class="button secondary" type="button" data-i18n="lyricVideo.prepare">Detect timing</button>
+                <button id="video-lyrics-manual" class="text-button" type="button" data-i18n="lyricVideo.manual">Time lines manually</button>
+                <button id="video-lyrics-add-line" class="text-button" type="button" data-i18n="lyricVideo.addLine">Add line</button>
+                <button id="video-lyrics-cancel" class="text-button" type="button" data-i18n="lyricVideo.cancel" hidden>Cancel detection</button>
+              </div>
+              <div class="lyric-progress" id="video-lyrics-progress-wrap" hidden>
+                <progress id="video-lyrics-progress" max="100" data-i18n-aria="lyricVideo.progress"></progress>
+              </div>
+              <p id="video-lyrics-status" class="input-note" role="status" hidden></p>
+              <a id="video-lyrics-setup" class="text-button" href="/live/voices/import/" target="_blank" rel="noopener" data-i18n="lyricVideo.setup" hidden>Set up transcription in My Voices</a>
+              <section id="video-lyrics-review" class="lyric-review" hidden>
+                <div class="lyric-review-header">
+                  <h4 data-i18n="lyricVideo.review">Review timing</h4>
+                  <button id="video-lyrics-filter" class="text-button" type="button" aria-pressed="false" hidden></button>
+                </div>
+                <p id="video-lyrics-summary" class="input-note"></p>
+                <ol id="video-lyrics-lines" class="lyric-lines" data-i18n-aria="lyricVideo.lines"></ol>
+                <label id="video-lyrics-accept-field" class="check lyric-estimates" hidden>
+                  <input id="video-lyrics-accept" type="checkbox">
+                  <span data-i18n="lyricVideo.accept">Use the remaining estimated timings</span>
+                </label>
+                <div id="video-lyrics-editor" class="lyric-editor" hidden>
+                  <label>
+                    <span data-i18n="lyricVideo.lineText">Line text</span>
+                    <textarea id="video-lyric-line-text" rows="2" maxlength="240"></textarea>
+                  </label>
+                  <div class="lyric-timing-fields">
+                    <label><span data-i18n="lyricVideo.start">Start (seconds)</span>
+                      <input id="video-lyric-line-start" type="number" min="0" step=".001">
+                    </label>
+                    <label><span data-i18n="lyricVideo.end">End (seconds)</span>
+                      <input id="video-lyric-line-end" type="number" min="0" step=".001">
+                    </label>
+                  </div>
+                  <label>
+                    <span data-i18n="lyricVideo.lineEffect">Effect for this line</span>
+                    <select id="video-lyric-line-effect">
+                      <option value="" data-i18n="lyricVideo.useDefault">Use the video effect</option>
+                      <option value="karaoke" data-i18n="lyricVideo.karaoke">Karaoke with jumping marker</option>
+                      <option value="highlight" data-i18n="lyricVideo.highlight">Word highlight</option>
+                      <option value="typewriter" data-i18n="lyricVideo.typewriter">Words appear in time</option>
+                      <option value="fade" data-i18n="lyricVideo.fade">Fade in and out</option>
+                      <option value="none" data-i18n="lyricVideo.static">Static text</option>
+                    </select>
+                  </label>
+                  <div class="lyric-button-row">
+                    <button id="video-lyric-line-save" class="button secondary" type="button" data-i18n="lyricVideo.saveLine">Save line</button>
+                    <button id="video-lyric-line-discard" class="text-button" type="button" data-i18n="lyricVideo.discard" hidden>Discard edits</button>
+                    <button id="video-lyric-line-listen" class="text-button" type="button" data-i18n="lyricVideo.listen">Listen here</button>
+                    <button id="video-lyric-line-remove" class="text-button lyric-remove" type="button" data-i18n="lyricVideo.remove">Remove line</button>
+                  </div>
+                  <details id="video-lyric-word-editor" class="lyric-word-timing">
+                    <summary data-i18n="lyricVideo.wordTiming">Word timing</summary>
+                    <label><span data-i18n="lyricVideo.word">Word</span>
+                      <select id="video-lyric-word"></select>
+                    </label>
+                    <div class="lyric-timing-fields">
+                      <label><span data-i18n="lyricVideo.start">Start (seconds)</span>
+                        <input id="video-lyric-word-start" type="number" min="0" step=".001">
+                      </label>
+                      <label><span data-i18n="lyricVideo.end">End (seconds)</span>
+                        <input id="video-lyric-word-end" type="number" min="0" step=".001">
+                      </label>
+                    </div>
+                    <div class="lyric-button-row">
+                      <button id="video-lyric-word-now" class="text-button" type="button" data-i18n="lyricVideo.wordNow">Use playback position as start</button>
+                      <button id="video-lyric-word-save" class="button secondary" type="button" data-i18n="lyricVideo.wordSave">Save word timing</button>
+                    </div>
+                  </details>
+                </div>
+              </section>
+              <label>
+                <span data-i18n="lyricVideo.effect">Default text effect</span>
+                <select id="video-lyric-effect">
+                  <option value="karaoke" data-i18n="lyricVideo.karaoke">Karaoke with jumping marker</option>
+                  <option value="highlight" data-i18n="lyricVideo.highlight">Word highlight</option>
+                  <option value="typewriter" data-i18n="lyricVideo.typewriter">Words appear in time</option>
+                  <option value="fade" data-i18n="lyricVideo.fade">Fade in and out</option>
+                  <option value="none" data-i18n="lyricVideo.static">Static text</option>
+                </select>
+              </label>
+              <details id="video-lyric-look" class="lyric-look">
+                <summary data-i18n="lyricVideo.look">Text and marker appearance</summary>
+                <div class="lyric-timing-fields">
+                  <label><span data-i18n="lyricVideo.position">Position</span>
+                    <select id="video-lyric-position">
+                      <option value="lower" data-i18n="lyricVideo.lower">Bottom</option>
+                      <option value="middle" data-i18n="lyricVideo.middle">Center</option>
+                      <option value="upper" data-i18n="lyricVideo.upper">Top</option>
+                    </select>
+                  </label>
+                  <label><span data-i18n="lyricVideo.size">Text size</span>
+                    <select id="video-lyric-size">
+                      <option value="4" data-i18n="lyricVideo.small">Small</option>
+                      <option value="5" data-i18n="lyricVideo.medium" selected>Medium</option>
+                      <option value="7" data-i18n="lyricVideo.large">Large</option>
+                    </select>
+                  </label>
+                  <label class="video-colour"><span data-i18n="lyricVideo.color">Text color</span>
+                    <input id="video-lyric-color" type="color" value="#ffffff">
+                  </label>
+                  <label class="video-colour"><span data-i18n="lyricVideo.accent">Highlight color</span>
+                    <input id="video-lyric-accent" type="color" value="#e0ba70">
+                  </label>
+                </div>
+                <label class="check lyric-box">
+                  <input id="video-lyric-box" type="checkbox" checked>
+                  <span data-i18n="lyricVideo.box">Dark backing behind text</span>
+                </label>
+                <div id="video-lyric-marker-controls" class="lyric-marker-controls">
+                  <label>
+                    <span data-i18n="lyricVideo.marker">Custom karaoke marker (optional)</span>
+                    <input id="video-lyric-marker" type="file" accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp" aria-describedby="video-lyric-marker-name">
+                  </label>
+                  <p class="input-note" id="video-lyric-marker-name" hidden></p>
+                  <button id="video-lyric-marker-reset" class="text-button" type="button" data-i18n="lyricVideo.resetMarker" hidden>Use the regular dot</button>
+                </div>
+              </details>
+            </div>
+          </details>
+        </div>
+
+        <section class="video-screen" aria-labelledby="video-preview-title">
+          <div class="video-screen-header">
+            <h3 id="video-preview-title" data-i18n="video.preview">Artwork preview</h3>
+            <span id="video-frame-size" class="input-note">1920 × 1080</span>
+          </div>
+          <figure id="video-preview" class="video-preview" data-aspect="landscape">
+            <canvas id="video-preview-canvas" width="640" height="360" aria-label="Artwork preview" data-i18n-aria="video.preview"></canvas>
+            <div id="video-preview-empty" class="video-preview-empty">
+              <svg viewBox="0 0 48 48" height="44" width="44" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5">
+                <rect x="5" y="8" width="38" height="32" rx="5"></rect><path d="m5 32 11-11 9 9 5-5 13 12"></path><circle cx="30" cy="18" r="2.5"></circle>
+              </svg>
+              <p data-i18n="video.chooseImages">Add at least one image.</p>
+            </div>
+            <img id="video-preview-label" alt="Created in Mymio with Akustia. getmymio.github.io" src="./quick-video/brand-label.png" hidden>
+            <div id="video-lyrics-overlay" class="lyric-overlay" data-position="lower" aria-hidden="true" hidden>
+              <div id="video-lyrics-overlay-line" class="lyric-overlay-line"></div>
+            </div>
+          </figure>
+          <div class="video-preview-controls">
+            <p id="video-preview-help" class="input-note" data-i18n="video.previewHelp">A short, silent preview of the artwork and motion.</p>
+            <button class="button secondary" id="video-play-preview" type="button" data-i18n="video.playPreview" disabled>Play preview</button>
+          </div>
+        </section>
+      </div>
+      <footer class="video-footer">
+        <div>
+          <p id="video-status" class="form-status" role="status" hidden></p>
+          <p id="video-requirements" class="input-note" role="status"></p>
+        </div>
+        <label class="video-name"><span data-i18n="results.nameOptional">Version name (optional)</span>
+          <input id="video-version-name" type="text" maxlength="80">
+        </label>
+        <button class="button primary" id="video-export" type="submit" data-i18n="video.export" disabled>Create MP4</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <dialog id="pitch-dialog" aria-labelledby="pitch-title">
     <div class="dialog-inner">
       <header class="dialog-header">
-        <div><h2 id="quick-video-title" data-i18n="video.title">Quick Video</h2>
-          <p data-i18n="video.intro">Turn a track and a few stills into a 1080p MP4.</p></div>
-        <button class="text-button" type="button" id="close-quick-video" data-i18n="video.close">Close</button>
-      </header>
-      <form id="quick-video-form">
-        <p id="video-source-label" class="input-note" hidden></p>
-        <label id="video-file-field"><span data-i18n="video.audio">Audio (MP3 or WAV)</span>
-          <input id="video-audio" type="file" accept=".mp3,.wav,audio/mpeg,audio/wav">
-        </label>
-        <label><span data-i18n="video.images">Images (up to 12)</span>
-          <input id="video-images" type="file" accept="image/png,image/jpeg,image/webp" multiple>
-        </label>
-        <ol id="video-image-order" class="video-image-order" hidden></ol>
-        <div class="field-grid">
-          <label><span data-i18n="video.layout">Layout</span>
-            <select id="video-mode">
-              <option value="cards" data-i18n="video.cards">Mymio splash cards</option>
-              <option value="artwork" data-i18n="video.artwork">Artwork with a small Mymio label</option>
-            </select>
-          </label>
-          <label id="video-position-field" hidden><span data-i18n="video.position">Label position</span>
-            <select id="video-position">
-              <option value="bottom-left" data-i18n="video.bottomLeft">Bottom left</option>
-              <option value="bottom-right" data-i18n="video.bottomRight">Bottom right</option>
-              <option value="top-left" data-i18n="video.topLeft">Top left</option>
-              <option value="top-right" data-i18n="video.topRight">Top right</option>
-            </select>
-          </label>
-          <label id="video-transition-field" hidden><span data-i18n="video.transition">Between images</span>
-            <select id="video-transition">
-              <option value="cut" data-i18n="video.cut">Cut</option>
-              <option value="dissolve" data-i18n="video.dissolve">Dissolve</option>
-              <option value="wipe" data-i18n="video.wipe">Wipe</option>
-              <option value="slide" data-i18n="video.slide">Slide</option>
-              <option value="iris" data-i18n="video.iris">Iris reveal</option>
-            </select>
-          </label>
+        <div>
+          <h2 id="pitch-title" data-i18n="pitch.title">Adjust pitch</h2>
+          <p class="input-note" data-i18n="pitch.intro">Match a reference or shift the melody yourself. The new WAV keeps the original timing.</p>
         </div>
-        <p id="video-cards-note" class="input-note" data-i18n="video.rule">Four cards at the start and the support card again at the end. Each holds for up to 5 seconds or 10% of the track, whichever is shorter.</p>
-        <figure id="video-preview" class="video-preview" hidden>
-          <img id="video-preview-image" alt="" class="video-preview-image">
-          <img id="video-preview-label" alt="Created in Mymio with Akustia. getmymio.github.io" src="./quick-video/brand-label.png">
-        </figure>
-        <p id="video-status" class="form-status" role="status" hidden></p>
-        <div class="form-actions"><button class="button primary" type="submit" data-i18n="video.export">Create MP4</button></div>
+        <form method="dialog"><button class="button secondary" type="submit" data-i18n="close">Close</button></form>
+      </header>
+      <form id="pitch-form">
+        <audio id="pitch-source-player" controls preload="none"></audio>
+        <label><span data-i18n="pitch.mode">Pitch adjustment</span>
+          <select id="pitch-mode">
+            <option value="match" data-i18n="pitch.match">Match reference pitch</option>
+            <option value="octave" data-i18n="pitch.octave">Match octave · keep song key</option>
+            <option value="manual" data-i18n="pitch.manual">Manual shift</option>
+          </select>
+        </label>
+        <label id="pitch-semitones-field" hidden><span data-i18n="pitch.semitones">Semitones (−12 to +12)</span>
+          <input type="number" id="pitch-semitones" min="-12" max="12" step="0.1" value="0" required>
+        </label>
+        <div id="pitch-reference">
+          <label><span data-i18n="pitch.reference">Pitch reference</span>
+            <select id="pitch-reference-kind">
+              <option value="file" data-i18n="split.file">Audio file</option>
+              <option value="profile" data-i18n="myVoices">My Voices</option>
+            </select>
+          </label>
+          <label id="pitch-reference-file-field"><span data-i18n="pitch.recording">Reference recording</span>
+            <input type="file" id="pitch-reference-file" accept="audio/*,.wav,.mp3,.flac,.m4a">
+          </label>
+          <div id="pitch-reference-profile-fields" class="field-grid" hidden>
+            <label><span data-i18n="voiceProfile">Voice profile</span><select id="pitch-profile"></select></label>
+            <label><span data-i18n="referenceTake">Reference take</span><select id="pitch-take"></select></label>
+          </div>
+        </div>
+        <p class="input-note" data-i18n="pitch.keyHelp">For an existing backing track, octave matching keeps the notes in the same key. Use an isolated vocal as the reference.</p>
+        <p class="input-note" data-i18n="pitch.license">Pitch resynthesis is available for non-commercial use.</p>
+        <label><span data-i18n="results.nameOptional">Version name (optional)</span>
+          <input id="pitch-version-name" maxlength="80" type="text">
+        </label>
+        <label class="check"><input type="checkbox" id="pitch-rights"><span data-i18n="pitch.rights">I have permission to use these recordings.</span></label>
+        <p id="pitch-status" class="form-status" role="status" hidden></p>
+        <div class="dialog-actions">
+          <button id="pitch-setup" class="button secondary" type="button" data-i18n="modelSetup" hidden>Model setup</button>
+          <button id="pitch-render" class="button primary" type="submit" data-i18n="pitch.render">Render pitch preview</button>
+        </div>
       </form>
+    </div>
+  </dialog>
+
+  <dialog id="singer-replacements" aria-labelledby="singer-replacements-title">
+    <div class="dialog-inner">
+      <header class="dialog-header">
+        <div>
+          <h2 id="singer-replacements-title" data-i18n="split.assign">Choose replacement voices</h2>
+          <p class="input-note" id="singer-replacements-help">Pick a replacement voice for each track you want to change.</p>
+        </div>
+        <form method="dialog"><button class="button secondary" type="submit" data-i18n="video.close">Close</button></form>
+      </header>
+      <form id="singer-replacement-form">
+        <div id="singer-assignments"></div>
+        <details id="singer-vocal-processing" class="advanced" hidden>
+          <summary data-i18n="vocalProcessing.label">Vocal level before conversion</summary>
+        </details>
+        <details id="singer-mix-settings" class="advanced mix-settings">
+          <summary data-i18n="mix.title">Final mix</summary>
+          <div id="singer-mix-controls"></div>
+        </details>
+        <label><span data-i18n="results.nameOptional">Version name (optional)</span>
+          <input id="singer-version-name" maxlength="80" type="text">
+        </label>
+        <label class="check"><input type="checkbox" id="singer-rights"><span data-i18n="split.rights">I have permission to use these voices.</span></label>
+        <p id="singer-replacement-status" class="form-status" role="status" hidden></p>
+        <div class="dialog-actions">
+          <button id="singer-setup" class="button secondary" type="button" data-i18n="modelSetup" hidden>Model setup</button>
+          <button id="singer-render" class="button primary" type="submit" data-i18n="split.render">Replace selected singers</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <template id="vocal-processing-template">
+    <div class="vocal-processing-stages">
+      <div class="vocal-processing-stage" data-vocal-gain="auto_gain">
+        <label class="confirmation"><input type="checkbox"><span data-i18n="vocalProcessing.autoGain">Auto-gain</span></label>
+        <p class="input-note" data-vocal-help data-i18n="vocalProcessing.autoGainHelp">Uses one gain adjustment for the whole vocal.</p>
+        <div class="vocal-gain-options" hidden>
+          <label data-vocal-mode><span data-i18n="vocalProcessing.autoGainMode">Loudness mode</span>
+            <select><option value="automatic" data-i18n="automatic">Automatic</option><option value="manual" data-i18n="vocalProcessing.manual">Manual</option></select>
+          </label>
+          <p class="input-note" data-vocal-automatic data-i18n="vocalProcessing.autoGainSource">Matches the loudness measured on the original isolated vocal.</p>
+          <div data-vocal-manual hidden>
+            <label><span data-i18n="vocalProcessing.loudness">Target loudness</span>
+              <span class="unit-input"><input data-vocal-field="auto_gain_lufs" type="number" min="-36" max="-12" step="any" value="-18" required><span>LUFS</span></span>
+            </label>
+          </div>
+        </div>
+      </div>
+      <div class="vocal-processing-stage" data-vocal-gain="gain_rider">
+        <label class="confirmation"><input type="checkbox"><span data-i18n="vocalProcessing.rider">Vocal rider</span></label>
+        <p class="input-note" data-vocal-help data-i18n="vocalProcessing.riderHelp">Raises quiet phrases and lowers loud ones.</p>
+        <div class="vocal-gain-options" hidden>
+          <label data-vocal-mode><span data-i18n="vocalProcessing.riderMode">Phrase levelling mode</span>
+            <select><option value="automatic" data-i18n="automatic">Automatic</option><option value="manual" data-i18n="vocalProcessing.manual">Manual</option></select>
+          </label>
+          <p class="input-note" data-vocal-automatic data-i18n="vocalProcessing.riderSource">Derives the target and adjustment range from phrase levels in the original isolated vocal.</p>
+          <div class="field-grid" data-vocal-manual hidden>
+            <label><span data-i18n="vocalProcessing.riderTarget">Target phrase level</span>
+              <span class="unit-input"><input data-vocal-field="rider_target_dbfs" type="number" min="-45" max="-9" step="any" value="-18" required><span>dBFS</span></span>
+            </label>
+            <label><span data-i18n="vocalProcessing.riderRange">Maximum adjustment</span>
+              <span class="unit-input"><input data-vocal-field="rider_range_db" type="number" min="3" max="6" step="any" value="4" required><span>dB</span></span>
+            </label>
+          </div>
+        </div>
+      </div>
+      <div class="vocal-processing-stage" data-vocal-gain="dynamics">
+        <label class="confirmation"><input type="checkbox" checked><span data-i18n="vocalProcessing.dynamics">Pre-swap dynamics</span></label>
+        <p class="input-note" data-vocal-help data-i18n="vocalProcessing.dynamicsHelp">Uses compression, de-essing and a limiter to tame peaks and sharp consonants.</p>
+      </div>
+    </div>
+  </template>
+
+  <template id="mix-controls-template">
+    <div class="mix-fields">
+      <label><span data-i18n="vocalLevel">Vocal level</span>
+        <span class="unit-input"><input data-mix-field="vocal_gain_db" type="number" min="-30" max="12" step="any" value="0" required><span>dB</span></span>
+      </label>
+      <label data-mix-backing><span data-i18n="backingLevel">Backing level</span>
+        <span class="unit-input"><input data-mix-field="backing_gain_db" type="number" min="-30" max="12" step="any" value="0" required><span>dB</span></span>
+      </label>
+      <label><span data-i18n="mix.dynamics">Vocal EQ and compression</span>
+        <select data-mix-field="vocal_eq_compression">
+          <option value="subtle" data-i18n="mix.subtle">Subtle</option>
+          <option value="light" data-i18n="mix.light">Light</option>
+          <option value="aggressive" data-i18n="mix.aggressive">Aggressive</option>
+        </select>
+      </label>
+      <label><span data-i18n="mix.reverb">Vocal reverb</span>
+        <select data-mix-field="vocal_reverb">
+          <option value="subtle" data-i18n="mix.subtle">Subtle</option>
+          <option value="light" data-i18n="mix.light">Light</option>
+          <option value="spacy" data-i18n="mix.spacy">Spacy</option>
+        </select>
+      </label>
+    </div>
+    <p class="input-note" data-i18n="mix.controlHelp">Subtle keeps the vocal close. Light adds more polish or room. Aggressive gives the vocal a stronger presence, and Spacy adds a longer reverb.</p>
+    <details class="advanced mix-pitch-settings">
+      <summary data-i18n="mix.pitch">Finished vocal pitch shift</summary>
+      <div class="pitch-before-controls">
+        <label><span data-i18n="mix.preSwapShift">Shift by</span>
+          <span class="unit-input"><input data-mix-field="mix_pitch" type="number" min="-12" max="12" step="any" value="0" required><span data-i18n="mix.semitones">semitones</span></span>
+        </label>
+        <p class="input-note" data-i18n="mix.pitchHelp">Zero keeps the original pitch. The shift keeps the timing and leaves the backing track unchanged.</p>
+      </div>
+      <button class="button secondary" type="button" data-mix-pitch-setup data-i18n="mix.pitchSetup" hidden>Set up AI pitch shifting</button>
+    </details>
+  </template>
+
+  <template id="pre-swap-pitch-template">
+    <div class="pitch-before-controls">
+      <label><span data-i18n="mix.preSwapShift">Shift by</span>
+        <span class="unit-input"><input type="number" min="-12" max="12" step="any" value="0" required><span data-i18n="mix.semitones">semitones</span></span>
+      </label>
+      <p class="input-note" data-i18n="mix.preSwapHelp">Set the pitch of the prepared vocal before applying the selected voice. Zero keeps the guide’s original pitch.</p>
+    </div>
+    <button class="button secondary" type="button" data-pitch-setup data-i18n="mix.pitchSetup" hidden>Set up AI pitch shifting</button>
+  </template>
+
+  <dialog id="remix-dialog" aria-labelledby="remix-title">
+    <div class="dialog-inner">
+      <header class="dialog-header">
+        <div>
+          <h2 id="remix-title" data-i18n="mix.remix">Remix audio</h2>
+          <p data-i18n="mix.remixHelp">Change the balance or vocal effects using the saved audio. This creates a new version without generating the voice again.</p>
+        </div>
+        <form method="dialog"><button type="submit" class="button secondary" data-i18n="close">Close</button></form>
+      </header>
+      <form id="remix-form">
+        <div id="remix-controls"></div>
+        <details id="remix-source-settings" class="advanced" hidden>
+          <summary data-i18n="mix.source">Vocal to mix</summary>
+          <label><span data-i18n="mix.sourceLabel">Use recording</span><select id="remix-stem"></select></label>
+        </details>
+        <label><span data-i18n="results.nameOptional">Version name (optional)</span><input id="remix-name" type="text" maxlength="80"></label>
+        <p id="remix-status" role="status" class="form-status error" hidden></p>
+        <div class="dialog-actions">
+          <button id="remix-reset" class="button secondary" type="button" data-i18n="mix.resetChanges">Reset changes</button>
+          <button class="button primary" type="submit" data-i18n="mix.queue">Queue remix</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog id="pre-swap-pitch-dialog" aria-labelledby="retake-pitch-title">
+    <div class="dialog-inner">
+      <header class="dialog-header">
+        <div>
+          <h2 id="retake-pitch-title" data-i18n="mix.changePreSwap">Change pitch before replacement</h2>
+          <p data-i18n="mix.retakeHelp">Reuse the prepared vocal and saved voice to render a new version. You can adjust the mix in the same pass.</p>
+        </div>
+        <form method="dialog"><button type="submit" class="button secondary" data-i18n="close">Close</button></form>
+      </header>
+      <form id="pre-swap-pitch-form">
+        <div id="retake-pre-swap-controls"></div>
+        <details id="retake-mix-settings" class="advanced">
+          <summary data-i18n="mix.title">Final mix</summary>
+          <div id="retake-mix-controls"></div>
+        </details>
+        <label><span data-i18n="results.nameOptional">Version name (optional)</span><input id="pre-swap-version-name" type="text" maxlength="80"></label>
+        <p id="pre-swap-effect" class="input-note" role="status"></p>
+        <p id="pre-swap-status" role="status" class="form-status error" hidden></p>
+        <div class="dialog-actions"><button class="button primary" type="submit" data-i18n="mix.queueRetake">Queue new mix</button></div>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog id="split-rerun" aria-labelledby="split-rerun-title">
+    <div class="dialog-inner">
+      <header class="dialog-header">
+        <div><h2 id="split-rerun-title" data-i18n="split.rerun">Rerun part of the split</h2>
+          <p data-i18n="split.rerunHelp">Earlier audio is reused. The new result appears under this song.</p></div>
+        <form method="dialog"><button class="button secondary" type="submit" data-i18n="close">Close</button></form>
+      </header>
+      <form id="split-rerun-form">
+        <label><span data-i18n="split.rerunStep">Start from</span>
+          <select id="split-rerun-step">
+            <option value="analysis" data-i18n="split.analysisOnly">Singer analysis</option>
+            <option value="restoration" data-i18n="split.restoreAndAnalyze">Vocal restoration, then singer analysis</option>
+          </select>
+        </label>
+        <fieldset class="file-block" id="split-rerun-restoration" hidden>
+          <label class="check"><input type="checkbox" id="split-rerun-restore"><span data-i18n="vocalStages.restore">Restore vocal detail</span></label>
+          <label id="split-rerun-style-field"><span data-i18n="restoration.label">Vocal restoration</span>
+            <select id="split-rerun-style">
+              <option value="apollo" data-i18n="restoration.apollo">Fast</option>
+              <option value="mossformer-sr" data-i18n="restoration.mossformer">Balanced</option>
+              <option value="storm" data-i18n="restoration.storm">Slow</option>
+            </select>
+          </label>
+          <p id="split-rerun-style-help" class="input-note"></p>
+        </fieldset>
+        <div id="split-rerun-settings"></div>
+        <label><span data-i18n="results.nameOptional">Version name (optional)</span>
+          <input id="split-rerun-name" maxlength="80" type="text">
+        </label>
+        <p id="split-rerun-error" class="form-status error" role="status" hidden></p>
+        <div class="dialog-actions">
+          <button id="split-rerun-setup" class="button secondary" type="button" data-i18n="modelSetup" hidden>Model setup</button>
+          <button class="button primary" type="submit" data-i18n="split.runAgain">Start new split</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog id="results-dialog" aria-labelledby="results-title">
+    <div class="dialog-inner results-content">
+      <div class="results-masthead">
+        <header class="dialog-header">
+          <div class="results-identity">
+            <h2 id="results-title" tabindex="-1"></h2>
+            <span id="results-status" class="badge"></span>
+          </div>
+          <form method="dialog"><button class="button secondary" type="submit" data-i18n="close">Close</button></form>
+        </header>
+        <div id="results-version-header" class="results-version-header" hidden>
+          <h3 id="results-version-title" tabindex="-1"></h3>
+          <p id="results-version-change" class="input-note"></p>
+        </div>
+        <div class="results-tabs" role="tablist" data-i18n-aria="resultsWorkspace.views" aria-label="Result views">
+          <button id="results-tab-listen" role="tab" type="button" aria-controls="results-listen" aria-selected="false" tabindex="-1" data-results-view="listen" data-i18n="resultsWorkspace.listen">Listen</button>
+          <button id="results-tab-versions" role="tab" type="button" aria-controls="results-history" aria-selected="false" tabindex="-1" data-results-view="versions" data-i18n="resultsWorkspace.versions">Versions</button>
+          <button id="results-tab-details" role="tab" type="button" aria-controls="results-details" aria-selected="true" data-results-view="details" data-i18n="resultsWorkspace.details">Job details</button>
+        </div>
+      </div>
+      <section id="results-listen" class="results-panel" role="tabpanel" aria-labelledby="results-tab-listen" hidden>
+        <div id="results-body" class="results-body" hidden>
+          <section class="results-player" aria-labelledby="results-track-title">
+            <header class="results-player-head">
+              <h3 id="results-track-title"></h3>
+              <div id="results-actions" class="results-actions"></div>
+            </header>
+            <div id="results-audio-panel" hidden>
+              <div class="results-waveform-frame">
+                <canvas id="results-waveform" aria-hidden="true"></canvas>
+                <span id="results-waveform-message" class="results-waveform-message input-note" role="status" hidden></span>
+              </div>
+              <input id="results-seek" type="range" min="0" max="0" step="any" value="0" aria-label="Song position">
+              <div class="results-playback">
+                <button id="results-play" type="button" class="button primary"></button>
+                <span id="results-clock"></span>
+                <button id="results-compare" type="button" class="button secondary" hidden></button>
+              </div>
+              <details id="results-loop-settings" class="results-loop-settings">
+                <summary data-i18n="results.loop">Loop a section</summary>
+                <fieldset class="results-loop" data-i18n-aria="results.loop" aria-label="Loop a section">
+                  <label class="check"><input id="results-loop" type="checkbox"><span data-i18n="results.repeat">Repeat</span></label>
+                  <label><span data-i18n="results.from">Start (seconds)</span><input id="results-start" type="number" min="0" step="any" value="0"></label>
+                  <label><span data-i18n="results.to">End (seconds)</span><input id="results-end" type="number" min="0" step="any"></label>
+                  <button id="results-clear-loop" type="button" class="text-button" data-i18n="resultsWorkspace.clearLoop">Clear loop</button>
+                </fieldset>
+                <p class="input-note" data-i18n="results.drag">Drag across the waveform to select a section.</p>
+              </details>
+              <p id="results-play-error" class="input-note" role="status"></p>
+              <audio id="results-audio" preload="metadata"></audio>
+            </div>
+            <video id="results-video" controls preload="none" hidden></video>
+          </section>
+          <nav id="results-tracks" class="results-tracks" data-i18n-aria="results.tracks" aria-label="Audio stages"></nav>
+        </div>
+        <section id="results-edit" class="results-edit" aria-labelledby="results-edit-title" hidden>
+          <h3 id="results-edit-title" data-i18n="resultsWorkspace.newVersion">Make a new version</h3>
+          <div id="results-song-actions" class="results-edit-actions"></div>
+          <div id="results-analysis-actions" class="results-actions" hidden></div>
+        </section>
+      </section>
+      <section id="results-history" class="results-panel results-history" role="tabpanel" aria-labelledby="results-tab-versions" hidden>
+        <div class="results-history-head">
+          <div>
+            <h3 id="results-history-title" data-i18n="results.history">Version history</h3>
+            <p class="input-note" data-i18n="resultsWorkspace.versionHelp">Choose a version to open its audio or see what happened.</p>
+          </div>
+          <div class="results-actions">
+            <button id="results-latest" type="button" class="button secondary" data-i18n="results.goLatest">Go to latest</button>
+            <button id="results-rename" type="button" class="button secondary" data-i18n="results.rename">Rename</button>
+          </div>
+        </div>
+        <form id="results-name-form" class="results-name-form" hidden>
+          <label><span data-i18n="results.nameOptional">Version name (optional)</span>
+            <input id="results-name" type="text" maxlength="80">
+          </label>
+          <p class="input-note" data-i18n="results.autoNameHelp">Leave blank to use the change and timestamp.</p>
+          <div class="results-actions">
+            <button type="submit" class="button primary" data-i18n="results.saveName">Save name</button>
+            <button id="results-cancel-rename" type="button" class="button secondary" data-i18n="queue.cancel">Cancel</button>
+            </div>
+          <p id="results-name-error" class="form-status error" role="status" hidden></p>
+        </form>
+        <nav id="results-tree" data-i18n-aria="results.history" aria-label="Version history"></nav>
+        <p id="results-history-error" class="input-note" role="status" hidden></p>
+      </section>
+      <section id="results-details" class="results-panel" role="tabpanel" aria-labelledby="results-tab-details">
+        <div id="results-job-state" class="results-job-state" hidden>
+          <strong id="results-job-phase" aria-live="polite" hidden></strong>
+          <p id="results-job-guide"></p>
+          <div id="results-job-progress" class="results-job-progress" hidden>
+            <progress id="results-progress-bar" max="100" data-i18n-aria="resultsWorkspace.progress" aria-label="Render progress"></progress>
+            <span id="results-progress-number"></span>
+          </div>
+          <button id="results-last-playable" type="button" class="button secondary" data-i18n="queue.previousResult" hidden>Open previous result</button>
+        </div>
+        <button id="results-listen-ready" type="button" class="button secondary" data-i18n="resultsWorkspace.openAudio" hidden>Listen to this version</button>
+        <div id="results-recovery" class="results-actions"></div>
+        <div id="results-repair-actions" class="results-actions"></div>
+        <p id="results-recovery-message" class="input-note" role="status" hidden></p>
+        <section id="results-recipe" class="results-recipe" aria-labelledby="results-recipe-title" hidden>
+          <h3 id="results-recipe-title" data-i18n="recipe.title">Render recipe</h3>
+          <div id="results-recipe-summary" class="recipe-grid"></div>
+          <details id="results-recipe-settings" class="recipe-settings" hidden>
+            <summary data-i18n="recipe.settings">Processing settings</summary>
+            <div id="results-recipe-processing" class="recipe-grid"></div>
+          </details>
+        </section>
+        <div id="results-logs" class="results-logs"></div>
+        <p id="results-no-log" class="input-note" data-i18n="resultsWorkspace.noLog" hidden>There are no saved processing details for this job.</p>
+      </section>
     </div>
   </dialog>
 
@@ -309,8 +1063,9 @@
         <label id="setup-restoration-field" class="restoration-field" hidden>
           <span data-i18n="restoration.label">Vocal restoration</span>
           <select id="setup-restoration" aria-describedby="setup-restoration-help">
-            <option value="apollo" data-i18n="restoration.apollo">Apollo · Fast</option>
-            <option value="storm" data-i18n="restoration.storm">StoRM · Slow</option>
+            <option value="apollo" data-i18n="restoration.apollo">Fast</option>
+            <option value="mossformer-sr" data-i18n="restoration.mossformer" selected>Balanced</option>
+            <option value="storm" data-i18n="restoration.storm">Slow</option>
           </select>
           <span id="setup-restoration-help" class="input-note" aria-live="polite"></span>
         </label>

@@ -1,0 +1,36 @@
+const languages = ['en', 'pl', 'de', 'fr', 'it', 'sv', 'es'];
+const rows = {
+  newRender: ['New render', 'Nowe renderowanie', 'Neuer Render', 'Nouveau rendu', 'Nuovo rendering', 'Ny rendering', 'Nuevo render'],
+  filters: ['Render filters', 'Filtry renderów', 'Render-Filter', 'Filtres des rendus', 'Filtri dei rendering', 'Renderingsfilter', 'Filtros de renders'],
+  videos: ['Videos', 'Wideo', 'Videos', 'Vidéos', 'Video', 'Videor', 'Vídeos'],
+  finishedVideos: ['Finished videos', 'Gotowe filmy', 'Fertige Videos', 'Vidéos terminées', 'Video completati', 'Färdiga videor', 'Vídeos terminados'],
+  videoFrom: ['Source audio: {source}', 'Dźwięk źródłowy: {source}', 'Quellaudio: {source}', 'Audio source : {source}', 'Audio di origine: {source}', 'Ljudkälla: {source}', 'Audio de origen: {source}'],
+  watchVideo: ['Watch video', 'Odtwórz wideo', 'Video ansehen', 'Regarder la vidéo', 'Guarda il video', 'Spela upp videon', 'Ver vídeo'],
+  downloadVideo: ['Download MP4', 'Pobierz MP4', 'MP4 herunterladen', 'Télécharger le MP4', 'Scarica MP4', 'Ladda ned MP4', 'Descargar MP4'],
+  search: ['Search renders', 'Szukaj renderów', 'Render suchen', 'Rechercher des rendus', 'Cerca rendering', 'Sök renderingar', 'Buscar renders'],
+  searchPlaceholder: ['Song, version, or voice', 'Utwór, wersja lub głos', 'Song, Version oder Stimme', 'Morceau, version ou voix', 'Brano, versione o voce', 'Låt, version eller röst', 'Canción, versión o voz'],
+  sort: ['History order', 'Kolejność historii', 'Verlauf sortieren', 'Ordre de l’historique', 'Ordine della cronologia', 'Sortera historik', 'Orden del historial'],
+  newest: ['Newest first', 'Najpierw najnowsze', 'Neueste zuerst', 'Plus récents en premier', 'Più recenti prima', 'Nyaste först', 'Más recientes primero'],
+  oldest: ['Oldest first', 'Najpierw najstarsze', 'Älteste zuerst', 'Plus anciens en premier', 'Meno recenti prima', 'Äldsta först', 'Más antiguos primero'],
+  clearView: ['Show all renders', 'Pokaż wszystkie rendery', 'Alle Render anzeigen', 'Afficher tous les rendus', 'Mostra tutti i rendering', 'Visa alla renderingar', 'Mostrar todos los renders'],
+  loadOlder: ['Load older renders', 'Wczytaj starsze rendery', 'Ältere Render laden', 'Charger les rendus précédents', 'Carica i rendering precedenti', 'Läs in äldre renderingar', 'Cargar renders anteriores'],
+  loadingOlder: ['Loading older renders…', 'Wczytywanie starszych renderów…', 'Ältere Render werden geladen…', 'Chargement des rendus précédents…', 'Caricamento dei rendering precedenti…', 'Läser in äldre renderingar…', 'Cargando renders anteriores…'],
+  noMatch: ['No loaded renders match this search.', 'Brak pasujących renderów wśród wczytanych.', 'Keine geladenen Render entsprechen der Suche.', 'Aucun rendu chargé ne correspond à la recherche.', 'Nessun rendering caricato corrisponde alla ricerca.', 'Inga inlästa renderingar matchar sökningen.', 'Ningún render cargado coincide con la búsqueda.'],
+  searchCount: ['Renders shown: {count}', 'Widoczne rendery: {count}', 'Angezeigte Render: {count}', 'Rendus affichés : {count}', 'Rendering mostrati: {count}', 'Visade renderingar: {count}', 'Renders mostrados: {count}'],
+  running: ['Rendering now', 'Teraz renderowane', 'Aktive Render', 'Rendu en cours', 'Rendering in corso', 'Renderas nu', 'Renderizando ahora'],
+  queued: ['Up next', 'Następne w kolejce', 'Als Nächstes', 'À suivre', 'In coda', 'Näst på tur', 'En cola'],
+  attention: ['Needs attention', 'Wymaga uwagi', 'Handlungsbedarf', 'À vérifier', 'Da verificare', 'Behöver tillsyn', 'Requiere atención'],
+  finished: ['Finished renders', 'Gotowe rendery', 'Abgeschlossene Render', 'Rendus terminés', 'Rendering completati', 'Färdiga renderingar', 'Renders terminados'],
+  versions: ['Other versions ({count})', 'Inne wersje ({count})', 'Andere Versionen ({count})', 'Autres versions ({count})', 'Altre versioni ({count})', 'Andra versioner ({count})', 'Otras versiones ({count})'],
+  inspect: ['Render details', 'Szczegóły renderu', 'Renderdetails', 'Détails du rendu', 'Dettagli del rendering', 'Renderingsdetaljer', 'Detalles del render'],
+  reviewStopped: ['Review stopped version', 'Sprawdź zatrzymaną wersję', 'Gestoppte Version prüfen', 'Vérifier la version arrêtée', 'Esamina la versione interrotta', 'Granska stoppad version', 'Revisar la versión detenida'],
+  stopping: ['Stopping the render…', 'Zatrzymywanie renderu…', 'Render wird gestoppt…', 'Arrêt du rendu…', 'Arresto del rendering…', 'Stoppar renderingen…', 'Deteniendo el render…'],
+  failedStep: ['Failed step · {stage}', 'Nieudany etap · {stage}', 'Fehlgeschlagener Schritt · {stage}', 'Étape échouée · {stage}', 'Fase non riuscita · {stage}', 'Misslyckat steg · {stage}', 'Etapa fallida · {stage}'],
+  elapsed: ['Running for {duration}', 'Czas pracy: {duration}', 'Läuft seit {duration}', 'En cours depuis {duration}', 'In corso da {duration}', 'Har pågått i {duration}', 'En ejecución durante {duration}'],
+  checkpoint: ['Saved step: {stage}', 'Zapisany etap: {stage}', 'Gespeicherter Schritt: {stage}', 'Étape enregistrée : {stage}', 'Fase salvata: {stage}', 'Sparat steg: {stage}', 'Etapa guardada: {stage}'],
+  missingLink: ['This render could not be opened. Search the queue or try loading older renders.', 'Nie można otworzyć renderu. Przeszukaj kolejkę lub wczytaj starsze rendery.', 'Dieser Render konnte nicht geöffnet werden. Durchsuche die Warteschlange oder lade ältere Render.', 'Ce rendu n’a pas pu être ouvert. Recherchez-le dans la file ou chargez des rendus précédents.', 'Impossibile aprire questo rendering. Cerca nella coda o carica i rendering precedenti.', 'Det gick inte att öppna renderingen. Sök i kön eller läs in äldre renderingar.', 'No se pudo abrir este render. Busca en la cola o carga renders anteriores.'],
+};
+
+export const renderQueueMessages = Object.fromEntries(languages.map((language, index) => [
+  language, Object.fromEntries(Object.entries(rows).map(([key, translations]) => ['renderQueue.' + key, translations[index]])),
+]));

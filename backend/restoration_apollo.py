@@ -150,12 +150,12 @@ def install(runtime: Path, models: Path, python: Path, run, env: dict[str, str],
     if not os.environ.get(PYTHON_OVERRIDE) and not _runtime_ready(runtime):
         if not executable.is_file():
             base = _console_python(python)
-            report("setup", None, "Creating the private Apollo CPU runtime")
+            report("setup", None, "Creating a private CPU runtime")
             run([str(base), "-c", "import sys; assert sys.version_info[:2] == (3, 11)"], cwd=runtime,
                 env=env, stop=stop, label="Apollo Python 3.11 check", timeout=30)
             run([str(base), "-m", "venv", str(executable.parent.parent)], cwd=runtime,
                 env=env, stop=stop, label="Apollo CPU environment setup", timeout=300)
-        report("setup", None, "Installing Apollo CPU audio libraries")
+        report("setup", None, "Installing CPU audio libraries")
         run([str(executable), "-m", "pip", "install", f"torch=={TORCH_VERSION}",
              "--index-url", "https://download.pytorch.org/whl/cpu"], cwd=runtime, env=env,
             stop=stop, label="Apollo CPU PyTorch setup")
@@ -214,12 +214,12 @@ def restore(source: Path, target: Path, *, runtime: Path, models: Path, python: 
         match = re.fullmatch(r"APOLLO_WINDOW (\d+) ([1-9]\d*)", line.strip())
         if match:
             count, total = map(int, match.groups())
-            report("restoration", min(99, count * 100 // total), f"Restoring vocals with Apollo ({count} of {total})")
+            report("restoration", min(99, count * 100 // total), f"Restoring vocals ({count} of {total})")
         elif line.strip() == "APOLLO_HEADROOM":
             report("restoration", 99, "Preserving headroom in the restored vocal")
 
     target.parent.mkdir(parents=True, exist_ok=True)
-    report("restoration", 0, "Loading Apollo vocal restoration")
+    report("restoration", 0, "Loading vocal restoration.")
     with tempfile.TemporaryDirectory(prefix="apollo-", dir=target.parent) as scratch:
         pending = Path(scratch) / "restored.wav"
         run([str(_worker_python(runtime)), "-B", str(Path(__file__).resolve()), "--worker",
@@ -229,7 +229,7 @@ def restore(source: Path, target: Path, *, runtime: Path, models: Path, python: 
             raise RuntimeError("Apollo did not preserve the original vocal timing.")
         _check_cancelled(stop)
         pending.replace(target)
-    report("restoration", 100, "Apollo restored vocal is ready")
+    report("restoration", 100, "Vocal restoration is ready")
 
 
 def _predict_windows(samples, predict, on_window: Callable[[int, int], None]):

@@ -2,7 +2,13 @@ import { runtimeMessages } from './locale-messages.js';
 import { queueMessages } from './locale-queue-messages.js';
 import { staticMessages } from './locale-static.js';
 import { guideMessages } from './locale-guide.js';
+import { splitMessages } from './locale-split.js';
 import { videoMessages } from './locale-video.js';
+import { mixMessages } from './locale-mix.js';
+import { renderQueueMessages } from './locale-render-queue.js';
+import { resultsMessages } from './locale-results.js';
+import { recipeMessages } from './locale-recipe.js';
+import { lyricVideoMessages } from './locale-lyric-video.js';
 
 export const LANGUAGES = Object.freeze({
   en: 'English', pl: 'Polski', de: 'Deutsch', fr: 'Français', it: 'Italiano', sv: 'Svenska', es: 'Español',
@@ -44,7 +50,10 @@ export function setLanguagePreference(choice) {
 
 function message(key, language) {
   return runtimeMessages[language]?.[key] ?? queueMessages[language]?.[key] ??
-    guideMessages[language]?.[key] ?? staticMessages[language]?.[key] ?? videoMessages[language]?.[key];
+    guideMessages[language]?.[key] ?? staticMessages[language]?.[key] ?? videoMessages[language]?.[key] ??
+    splitMessages[language]?.[key] ?? mixMessages[language]?.[key] ??
+    renderQueueMessages[language]?.[key] ?? resultsMessages[language]?.[key] ?? recipeMessages[language]?.[key] ??
+    lyricVideoMessages[language]?.[key];
 }
 
 export function t(key, values = {}) {

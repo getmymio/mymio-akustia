@@ -286,7 +286,7 @@ class AdapterTests(unittest.TestCase):
 
         with (patch.object(self.engines, "_require") as require,
               patch.object(adapters, "_run", side_effect=worker)):
-            self.engines.clean_vocal(source, target, lambda *update: progress.append(update), self.stop)
+            self.engines._clean_frcrn_legacy(source, target, lambda *update: progress.append(update), self.stop)
         require.assert_called_once_with(adapters.FRCRN_ENGINE, "cpu")
         self.assertEqual(source.read_bytes(), target.read_bytes())
         self.assertEqual([(stage, value) for stage, value, _ in progress],
@@ -298,7 +298,7 @@ class AdapterTests(unittest.TestCase):
         with (patch.object(self.engines, "_require"),
               patch.object(adapters, "_run", side_effect=bad_worker)):
             with self.assertRaisesRegex(RuntimeError, "original vocal timing"):
-                self.engines.clean_vocal(source, target, self.report, self.stop)
+                self.engines._clean_frcrn_legacy(source, target, self.report, self.stop)
         self.assertEqual(source.read_bytes(), target.read_bytes())
 
     def test_download_rejects_invalid_hash_and_removes_partial(self):
