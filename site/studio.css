@@ -93,6 +93,27 @@ a { color: var(--accent); text-underline-offset: 0.22em; }
 .vocal-language { max-width: 300px; }
 .vocal-language .input-note { display: block; margin-top: 5px; font-weight: 400; }
 #render-form { display: flex; flex-direction: column; gap: 18px; }
+.track-prompt-heading { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 13px; }
+.song-prompt-steps {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px;
+  margin: 0 0 18px; padding: 0; list-style: none; color: var(--muted);
+}
+.song-prompt-steps li { padding: 7px 3px; border-top: 2px solid var(--edge); font-size: 0.85rem; font-weight: 600; }
+.song-prompt-steps [aria-current="step"] { color: var(--accent); border-color: var(--accent); }
+#song-prompt-form, .song-prompt-fields { display: grid; gap: 13px; }
+.song-prompt-genre-entry { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: end; }
+.song-prompt-genres { list-style: none; display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; }
+.song-prompt-genres li { max-width: 100%; min-width: 0; }
+.song-prompt-genres button {
+  display: flex; gap: 8px; align-items: center; max-width: 100%; text-align: start;
+  padding: 5px 10px; border: 1px solid var(--edge); border-radius: 16px;
+  background: var(--panel-raised); color: var(--text); overflow-wrap: anywhere;
+}
+.song-prompt-genres button:hover { border-color: var(--accent); }
+.song-prompt-genres li:first-child button { border-color: var(--accent); }
+.song-prompt-genres button span { flex: none; color: var(--muted); }
+.song-prompt-ai { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+#song-prompt-dialog .dialog-actions { margin-top: 0; }
 
 label, legend, .input-label { color: var(--text); font-size: 0.88rem; font-weight: 600; }
 label { display: block; min-width: 0; }

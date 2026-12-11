@@ -5,6 +5,7 @@ import { gainControls } from './gain-controls.js';
 import { mixControls } from './mix-controls.js';
 import { preSwapPitchControls } from './pre-swap-pitch.js';
 import { bindQuickVideo } from './quick-video.js';
+import { bindSongPrompt } from './song-prompt.js';
 import { applyStaticTranslations, getLanguage, getLanguagePreference, setLanguagePreference, t, LANGUAGES } from './locale.js';
 import {
   DEFAULT_REFERENCE_LIMIT, DEFAULT_RESTORATION,
@@ -169,6 +170,8 @@ function updateForm() {
   byId('guide-block').hidden = kind !== 'vocals' || !current.profile;
   byId('replacement-block').hidden = !isReplace || current.profile || isSplit;
   byId('prompt-field').hidden = !current.generates;
+  byId('open-song-prompt').hidden = !isMusic || !makesSinging;
+  byId('open-song-prompt').disabled = submitting;
   byId('lyrics-field').hidden = !makesSinging;
   byId('vocal-language-field').hidden = !makesSinging && !current.canSelectGuideLanguage;
   vocalLanguage.disabled = submitting || !availableLanguages.length;
@@ -370,6 +373,7 @@ function updateCatalog(info, connected) {
   }
   byId('open-quick-video').hidden = !(online && catalog?.quick_video && catalog?.ffmpeg_available);
   updateForm();
+  songPrompt.refreshModel();
 }
 
 function filePreview(inputName, audioName) {
@@ -576,6 +580,24 @@ document.addEventListener('play', event => {
   for (const player of document.querySelectorAll('audio')) if (player !== event.target) player.pause();
 }, true);
 
+const songPrompt = bindSongPrompt({
+  request,
+  refinement: () => online ? catalog?.song_prompt_refinement : undefined,
+  currentLanguage: () => requestedLanguage,
+  hasDescription: () => Boolean(byId('prompt').value.trim()),
+  apply(text, language) {
+    const prompt = byId('prompt');
+    prompt.value = text;
+    if (vocalLanguages().includes(language)) {
+      vocalLanguage.value = language;
+      vocalLanguage.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    status('songPrompt.applied');
+    prompt.focus();
+  },
+});
+byId('open-song-prompt').addEventListener('click', songPrompt.open);
+
 const openQuickVideo = bindQuickVideo(upload, job => queue.followVideo(job), {
   loadMixes({ q, before } = {}) {
     const params = new URLSearchParams();
@@ -622,6 +644,7 @@ byId('guide-setup').addEventListener('click', () => {
 
 function localizeWorkspace() {
   applyStaticTranslations();
+  songPrompt.localize();
   refreshProfiles(true);
   renderUploadLimits();
   updateForm();

@@ -12,6 +12,8 @@ import { renderQueueMessages } from '../site/locale-render-queue.js';
 import { resultsMessages } from '../site/locale-results.js';
 import { recipeMessages } from '../site/locale-recipe.js';
 import { lyricVideoMessages } from '../site/locale-lyric-video.js';
+import { songPromptMessages } from '../site/locale-song-prompt.js';
+import { buildSongPrompt } from '../site/song-prompt.js';
 import {
   ACCENT_ENGINE, DEFAULT_RESTORATION, DEREVERB_ENGINE, ENHANCEMENT_ENGINE, SEPARATION_ENGINE, preferredReference,
   restorationAvailable, restorationForTask, supportsPolishAccent, tasks, workflowModels, workflowTask,
@@ -19,7 +21,7 @@ import {
 
 const locales = ['en', 'pl', 'de', 'fr', 'it', 'sv', 'es'];
 const dictionaries = [staticMessages, runtimeMessages, queueMessages, guideMessages, videoMessages,
-  splitMessages, mixMessages, renderQueueMessages, resultsMessages, recipeMessages, lyricVideoMessages];
+  splitMessages, mixMessages, renderQueueMessages, resultsMessages, recipeMessages, lyricVideoMessages, songPromptMessages];
 const tokens = value => [...new Set(value.match(/\{\w+\}/g))].sort();
 const browser = { languages: ['nl-NL', 'pl-PL', 'de-DE'] };
 const saved = new Map();
@@ -35,6 +37,34 @@ const { remixSources } = await import('../site/mix-controls.js');
 const { savedGuidePitch } = await import('../site/pre-swap-pitch.js');
 const { renderGroupId } = await import('../site/jobs.js');
 const { latestVersion } = await import('../site/results.js');
+
+test('song prompt tags keep a dominant genre, custom influences, language and theme', () => {
+  const idea = { topic: '  Święta w górach ', language: 'pl',
+    genres: ['Polish highland folk', 'UK drill', 'Slow chamber waltz'] };
+  const prompt = buildSongPrompt(idea);
+  assert.match(prompt, /^Polish highland folk, UK drill influence, Slow chamber waltz influence, /);
+  assert.match(prompt, /white-voice harmonies, sliding 808s/);
+  assert.match(prompt, /Polish vocals, Polish lyrics, lyrical theme: Święta w górach$/);
+  assert.equal(buildSongPrompt({ ...idea, genres: ['Folk'] }).startsWith('Folk, '), true);
+  assert.match(buildSongPrompt(idea, ['bowed bass', 'Bowed bass', 'folk harmonies']), /bowed bass, folk harmonies/);
+  assert.doesNotMatch(buildSongPrompt(idea, ['bowed bass']), /sliding 808s/);
+});
+
+test('song prompts require one to five distinct genres and keep their whole brief within the caption limit', () => {
+  const idea = { topic: 'A winter evening', language: 'sv', genres: ['Folk'] };
+  for (const [input, error] of [
+    [{ ...idea, topic: ' ' }, /topicRequired/],
+    [{ ...idea, language: 'auto' }, /languageRequired/],
+    [{ ...idea, genres: [] }, /genreRequired/],
+    [{ ...idea, genres: ['Folk', ' folk '] }, /duplicateGenre/],
+    [{ ...idea, genres: ['Folk', 'Pop', 'Rock', 'Metal', 'Jazz', 'Soul'] }, /genreLimit/],
+  ]) assert.throws(() => buildSongPrompt(input), error);
+  const longIdea = { ...idea, topic: 'å'.repeat(360), genres: ['a', 'b', 'c', 'd', 'e'].map(value => value.repeat(120)) };
+  const output = buildSongPrompt(longIdea, ['x'.repeat(180), 'bowed fiddle']);
+  assert(output.length <= 1200);
+  assert(longIdea.genres.every(genre => output.includes(genre)));
+  assert.match(output, /Swedish lyrics, lyrical theme: å{360}$/);
+});
 
 test('video exports remain separate queue entries without taking the latest audio result', () => {
   const root = { id: 'song', kind: 'music', status: 'completed', created_at: 1, artifacts: [{ name: 'mix.wav' }] };

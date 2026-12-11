@@ -9,6 +9,7 @@ import { renderQueueMessages } from './locale-render-queue.js';
 import { resultsMessages } from './locale-results.js';
 import { recipeMessages } from './locale-recipe.js';
 import { lyricVideoMessages } from './locale-lyric-video.js';
+import { songPromptMessages } from './locale-song-prompt.js';
 
 export const LANGUAGES = Object.freeze({
   en: 'English', pl: 'Polski', de: 'Deutsch', fr: 'Français', it: 'Italiano', sv: 'Svenska', es: 'Español',
@@ -53,7 +54,7 @@ function message(key, language) {
     guideMessages[language]?.[key] ?? staticMessages[language]?.[key] ?? videoMessages[language]?.[key] ??
     splitMessages[language]?.[key] ?? mixMessages[language]?.[key] ??
     renderQueueMessages[language]?.[key] ?? resultsMessages[language]?.[key] ?? recipeMessages[language]?.[key] ??
-    lyricVideoMessages[language]?.[key];
+    lyricVideoMessages[language]?.[key] ?? songPromptMessages[language]?.[key];
 }
 
 export function t(key, values = {}) {

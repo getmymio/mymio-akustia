@@ -166,9 +166,13 @@
               <audio id="replacement-player" controls preload="metadata" aria-label="Listen to the new vocal" data-i18n-aria="listenReplacement" hidden></audio>
             </div>
 
-            <label id="prompt-field"><span id="prompt-label" data-i18n="describeTrack">Describe your track</span>
+            <div id="prompt-field">
+              <div class="track-prompt-heading">
+                <label id="prompt-label" for="prompt" data-i18n="describeTrack">Describe your track</label>
+                <button id="open-song-prompt" type="button" class="text-button" aria-haspopup="dialog" data-i18n="songPrompt.open" hidden>Song prompt helper</button>
+              </div>
               <textarea id="prompt" maxlength="1200" rows="4" placeholder="Slow, warm synths with a steady beat and a soft bass line" data-i18n-placeholder="musicPlaceholder"></textarea>
-            </label>
+            </div>
             <label id="lyrics-field" hidden><span data-i18n="lyrics">Lyrics</span> <span class="optional" data-i18n="optional">(optional)</span>
               <textarea id="lyrics" maxlength="6000" rows="5" aria-describedby="lyrics-help" placeholder="[Verse]&#10;Type or paste your lyrics here…" data-i18n-placeholder="lyricsPlaceholder"></textarea>
               <span id="lyrics-help" class="input-note" data-i18n="lyricsHelp">Leave this empty to generate lyrics from your description.</span>
@@ -304,6 +308,74 @@
 
   <div id="render-notices" class="render-notices" aria-label="Render notifications" data-i18n-aria="queue.notifications" role="region" hidden></div>
   <p id="render-notice-announcement" class="visually-hidden" role="status"></p>
+
+  <dialog id="song-prompt-dialog" aria-labelledby="song-prompt-title">
+    <div class="dialog-inner">
+      <header class="dialog-header">
+        <h2 id="song-prompt-title" data-i18n="songPrompt.heading">Build a song prompt</h2>
+        <form method="dialog"><button type="submit" class="button secondary" data-i18n="close">Close</button></form>
+      </header>
+      <ol class="song-prompt-steps" aria-label="Song prompt steps" data-i18n-aria="songPrompt.stepsLabel">
+        <li data-song-prompt-tab aria-current="step" data-i18n="songPrompt.stepIdea">Song idea</li>
+        <li data-song-prompt-tab data-i18n="songPrompt.stepGenres">Genres</li>
+        <li data-song-prompt-tab data-i18n="songPrompt.stepReview">Review</li>
+      </ol>
+      <form id="song-prompt-form" novalidate>
+        <div class="song-prompt-fields" data-song-prompt-step>
+          <label for="song-prompt-topic">
+            <span data-i18n="songPrompt.topic">What is the song about?</span>
+            <textarea id="song-prompt-topic" rows="3" maxlength="360" data-i18n-placeholder="songPrompt.topicPlaceholder" placeholder="A winter evening back home" required></textarea>
+          </label>
+          <label for="song-prompt-language">
+            <span data-i18n="vocalLanguage">Singing language</span>
+            <select id="song-prompt-language" data-language-options required>
+              <option value="" data-i18n="songPrompt.chooseLanguage">Choose a singing language</option>
+            </select>
+          </label>
+        </div>
+        <fieldset class="song-prompt-fields" data-song-prompt-step aria-describedby="song-prompt-genre-help" hidden>
+          <legend data-i18n="songPrompt.genres">Genres</legend>
+          <p id="song-prompt-genre-help" class="input-note" data-i18n="songPrompt.genreHelp">Choose one to five. The first sets the main style.</p>
+          <ul id="song-prompt-genres" class="song-prompt-genres" hidden></ul>
+          <p id="song-prompt-genre-count" class="input-note" role="status"></p>
+          <div class="song-prompt-genre-entry">
+            <label for="song-prompt-preset">
+              <span data-i18n="songPrompt.choosePreset">Genre preset</span>
+              <select id="song-prompt-preset">
+                <option value="" data-i18n="songPrompt.genrePlaceholder">Choose a genre</option>
+              </select>
+            </label>
+            <button id="song-prompt-add-preset" class="button secondary" type="button" data-i18n="songPrompt.addGenre">Add genre</button>
+          </div>
+          <div class="song-prompt-genre-entry">
+            <label for="song-prompt-custom">
+              <span data-i18n="songPrompt.customDescription">Describe your own genre</span>
+              <input id="song-prompt-custom" type="text" maxlength="120" placeholder="Dark Carpathian strings with a slow drill beat" data-i18n-placeholder="songPrompt.customPlaceholder">
+            </label>
+            <button id="song-prompt-add-custom" class="button secondary" type="button" data-i18n="songPrompt.addCustomGenre">Add custom genre</button>
+          </div>
+        </fieldset>
+        <div class="song-prompt-fields" data-song-prompt-step hidden>
+          <label for="song-prompt-preview">
+            <span data-i18n="songPrompt.preview">Prompt tags</span>
+            <textarea id="song-prompt-preview" maxlength="1200" rows="5"></textarea>
+          </label>
+          <div id="song-prompt-ai" class="song-prompt-ai" hidden>
+            <button id="song-prompt-refine" class="button secondary" type="button" data-i18n="songPrompt.refine">Refine with AI</button>
+          </div>
+          <p id="song-prompt-setup" class="input-note" hidden>
+            <span data-i18n="songPrompt.refineSetup">A local prompt model is needed for AI refinement.</span>
+            <a id="song-prompt-setup-link" href="/live/streamer/?tab=chat" target="_blank" rel="noopener" data-i18n="songPrompt.installModel">Set up prompt model</a>
+          </p>
+        </div>
+        <p id="song-prompt-status" class="form-status" role="status" aria-live="polite" hidden></p>
+        <div class="dialog-actions">
+          <button id="song-prompt-back" class="button secondary" type="button" data-i18n="songPrompt.back" hidden>Back</button>
+          <button id="song-prompt-next" class="button primary" type="submit" data-i18n="songPrompt.next">Next</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
 
   <dialog id="quick-video-dialog" aria-labelledby="quick-video-title">
     <header class="dialog-header video-header">

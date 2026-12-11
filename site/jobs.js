@@ -538,7 +538,7 @@ function appendVocalLevels(parent, levels, open) {
   parent.append(details);
 }
 
-export async function request(path, { method = 'GET', body } = {}) {
+export async function request(path, { method = 'GET', body, signal } = {}) {
   const headers = {};
   if (method !== 'GET') headers['X-Mymio-Launchpad'] = '1';
   if (body !== undefined && !(body instanceof FormData)) {
@@ -549,7 +549,7 @@ export async function request(path, { method = 'GET', body } = {}) {
   try {
     response = await fetch(api + path, {
       method, body, headers, cache: 'no-store',
-      signal: method === 'GET' ? AbortSignal.timeout(8000) : undefined,
+      signal: signal ?? (method === 'GET' ? AbortSignal.timeout(8000) : undefined),
     });
   } catch {
     throw new RequestError('queue.error.offline');
