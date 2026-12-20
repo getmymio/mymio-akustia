@@ -20,10 +20,11 @@ JPEG = b"\xff\xd8\xff"
 MARKER_LIMIT = 2 * 1024 * 1024
 
 
-def validate(lyrics, marker=None, *, duration=lyric_timing.MAX_DURATION):
+def validate(lyrics, marker=None, *, duration=lyric_timing.MAX_DURATION, publish=True):
     if lyrics is None and marker is None:
         return None
-    if not isinstance(lyrics, dict) or not isinstance(lyrics.get("lines"), list) or not lyrics["lines"]:
+    if (not isinstance(lyrics, dict) or not isinstance(lyrics.get("lines"), list)
+            or (not lyrics["lines"] and (publish or not lyrics.get("unplaced")))):
         raise ValueError("Add timed lyrics before rendering a lyric video.")
     style = lyrics.get("style", {})
     if not isinstance(style, dict) or not style.keys() <= DEFAULT_STYLE.keys():
@@ -37,12 +38,18 @@ def validate(lyrics, marker=None, *, duration=lyric_timing.MAX_DURATION):
     for key in ("color", "accent"):
         if not isinstance(style[key], str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", style[key]):
             raise ValueError("Choose a valid lyric color.")
-    lines = lyric_timing.validate_timeline(lyrics["lines"], duration)
+    lines = lyric_timing.validate_timeline(lyrics["lines"], duration) if lyrics["lines"] else []
+    if publish:
+        from .lrc import require_publication
+
+        require_publication({**lyrics, "lines": lines}, accept_estimates=lyrics.get("accept_estimates") is True)
     if sum(len(line["text"].split()) for line in lines) > lyric_timing.MAX_WORDS:
         raise ValueError(f"Use no more than {lyric_timing.MAX_WORDS:,} words in this lyric video.")
     if marker is not None and (not isinstance(marker, bytes) or len(marker) > MARKER_LIMIT
                                or not marker.startswith((PNG, JPEG))):
         raise ValueError("Choose a PNG or JPEG karaoke marker under 2 MB.")
+    if publish and lyrics.get("accept_estimates") is True:
+        lines = [{**line, "needs_review": False} for line in lines]
     return {"lines": lines, "style": style}
 
 

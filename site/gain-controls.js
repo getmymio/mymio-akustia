@@ -67,6 +67,19 @@ export function gainControls(details) {
       }
       return result;
     },
+    draft() {
+      const result = {};
+      for (const { key, toggle, select, fields } of stages) {
+        result[key] = toggle.checked;
+        if (select) result[`${key}_mode`] = select.value;
+        for (const field of fields) {
+          if (Number.isFinite(field.valueAsNumber) && field.validity.valid) {
+            result[field.dataset.vocalField] = field.valueAsNumber;
+          }
+        }
+      }
+      return result;
+    },
     set(values) {
       details.open = false;
       for (const { key, toggle, select, fields } of stages) {

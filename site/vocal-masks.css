@@ -1,0 +1,83 @@
+#vocal-masks {
+  width: min(960px, calc(100vw - 48px));
+}
+
+.vocal-mask-stem { margin-bottom: 10px; }
+.vocal-mask-mode button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+#vocal-masks-mode-help { margin: 4px 0 12px; }
+.vocal-mask-waveform { position: relative; }
+.vocal-mask-waveform canvas {
+  display: block;
+  width: 100%;
+  height: 132px;
+  touch-action: none;
+  cursor: crosshair;
+  border-radius: 6px;
+  background: var(--canvas);
+}
+.vocal-mask-waveform > p {
+  position: absolute;
+  z-index: 1;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  margin: 0;
+}
+.vocal-mask-playback {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px 10px;
+  margin: 10px 0 15px;
+}
+.vocal-mask-playback input { flex: 1 1 120px; }
+.vocal-mask-playback output { min-width: 12ch; font-variant-numeric: tabular-nums; text-align: end; }
+.vocal-mask-editor {
+  padding: 12px;
+  border: 1px solid var(--edge);
+  border-radius: 8px;
+}
+.vocal-mask-fields, .vocal-mask-target {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1.4fr;
+  gap: 10px;
+}
+.vocal-mask-target { grid-template-columns: 1fr 1fr; margin-top: 12px; }
+.vocal-mask-buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.vocal-mask-plan { margin-top: 16px; }
+.vocal-mask-plan h3 { font-size: .94rem; }
+.vocal-mask-list { list-style: none; padding: 0; }
+.vocal-mask-list li {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 9px;
+  padding: 7px 3px;
+  border-bottom: 1px solid var(--edge);
+}
+.vocal-mask-list li[aria-current] { background: var(--canvas); }
+.vocal-mask-row-text { flex: 1 1 16rem; min-width: 0; overflow-wrap: anywhere; }
+.vocal-mask-row-text strong { display: block; }
+.vocal-mask-row-text span { color: var(--muted); font-size: .87rem; font-variant-numeric: tabular-nums; }
+.vocal-mask-footer {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px 16px;
+  margin: 14px -2px 0;
+  padding: 10px 2px 0;
+  border-top: 1px solid var(--edge);
+  background: var(--panel);
+}
+.vocal-mask-version {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.vocal-mask-version label { min-width: 164px; }
+.vocal-mask-version button { flex-shrink: 0; }

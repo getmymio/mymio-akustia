@@ -3,7 +3,6 @@
 from dataclasses import dataclass
 from itertools import groupby
 from math import cos, pi, sin
-import wave
 
 
 VISUALIZERS = ("none", "waveform", "bars", "circle")
@@ -32,17 +31,18 @@ class AudioFrames:
 
 def analyze(source, total, fps, kind, stop):
     import numpy as np
+    import soundfile as sf
 
     result = AudioFrames([], [], [])
     try:
-        with wave.open(str(source), "rb") as audio:
-            rate, channels = audio.getframerate(), audio.getnchannels()
-            if channels not in (1, 2) or audio.getsampwidth() != 2:
-                raise ValueError("Prepare the soundtrack as mono or stereo PCM WAV for audio effects.")
-            window = np.zeros(FFT_SIZE, dtype=np.float32)
+        with sf.SoundFile(source) as audio:
+            rate = audio.samplerate
+            if audio.channels not in (1, 2):
+                raise ValueError("Use a mono or stereo soundtrack for audio effects.")
+            window = np.zeros((FFT_SIZE, audio.channels), dtype=np.float32)
             points = np.rint(np.linspace(0, FFT_SIZE - 1, WAVEFORM_POINTS)).astype(int)
             uses_spectrum = kind in ("bars", "circle")
-            taper = np.blackman(FFT_SIZE) / FFT_SIZE if uses_spectrum else None
+            taper = np.blackman(FFT_SIZE)[:, None] / FFT_SIZE if uses_spectrum else None
             edges = np.geomspace(45, 12000, BANDS + 1)
             bins = np.clip(np.floor(edges * FFT_SIZE / rate).astype(int), 1, FFT_SIZE // 2)
             slices = [slice(start, max(start + 1, end)) for start, end in zip(bins, bins[1:])]
@@ -55,26 +55,32 @@ def analyze(source, total, fps, kind, stop):
                 previous = position
                 if count:
                     if count >= FFT_SIZE:
-                        offset = min(position - FFT_SIZE, audio.getnframes())
-                        audio.setpos(offset)
+                        audio.seek(min(position - FFT_SIZE, audio.frames))
                     count = min(count, FFT_SIZE)
-                    data = np.frombuffer(audio.readframes(count), dtype="<i2")
-                    values = data.reshape(-1, channels).mean(axis=1, dtype=np.float32) / 32768
+                    data = audio.read(count, dtype="float32", always_2d=True)
+                    if not np.isfinite(data).all():
+                        raise ValueError("The soundtrack contains invalid samples and could not be analyzed.")
                     window[:-count] = window[count:]
                     window[-count:] = 0.
                     offset = FFT_SIZE - count
-                    window[offset:offset + len(values)] = values
-                energy = min(1., float(np.sqrt(np.mean(window ** 2))) * 4.)
+                    window[offset:offset + len(data)] = data
+                channel_energy = np.mean(window ** 2, axis=0)
+                energy = min(1., float(np.sqrt(channel_energy.max())) * 4.)
                 power += (energy - power) * (.54 if energy > power else .20)
                 result.power.append(power)
                 if kind == "waveform":
-                    result.waveform.append(np.clip(window[points] * 2.8, -1., 1.))
+                    # Preserve waveform polarity from the louder channel without phase cancellation.
+                    channel = channel_energy.argmax()
+                    result.waveform.append(np.clip(window[points, channel] * 2.8, -1., 1.))
                 elif uses_spectrum:
-                    spectrum = np.abs(np.fft.rfft(window * taper))
+                    magnitudes = np.abs(np.fft.rfft(window * taper, axis=0))
+                    spectrum = magnitudes.max(axis=1)
                     peak = [spectrum[span].max() for span in slices]
                     db = 20 * np.log10(np.maximum(peak, 1e-8))
                     result.bands.append(np.clip((db + 74) / 54, 0., 1.))
-    except (EOFError, OSError, wave.Error) as error:
+    except InterruptedError:
+        raise
+    except (OSError, sf.LibsndfileError) as error:
         raise ValueError("The soundtrack could not be read for audio effects.") from error
     return result
 

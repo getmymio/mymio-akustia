@@ -15,7 +15,6 @@ import re
 import sys
 import tempfile
 from threading import Event
-import wave
 
 
 ENGINE = "apollo"
@@ -188,16 +187,17 @@ def install(runtime: Path, models: Path, python: Path, run, env: dict[str, str],
     pending.replace(stamp)
 
 
-def _vocal_frames(path: Path) -> int:
+def _vocal_info(path: Path):
+    import soundfile as sf
+
     try:
-        with wave.open(str(path), "rb") as wav:
-            if (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) == (RATE, 2, 2):
-                frames = wav.getnframes()
-                if frames > 0:
-                    return frames
-    except (OSError, EOFError, wave.Error) as error:
+        info = sf.info(path)
+        if ((info.samplerate, info.channels) == (RATE, 2) and info.frames > 0
+                and info.format in ("WAV", "WAVEX", "RF64") and info.subtype in ("PCM_16", "PCM_24")):
+            return info
+    except (OSError, RuntimeError) as error:
         raise RuntimeError("Apollo needs a readable stereo 48 kHz PCM WAV.") from error
-    raise RuntimeError("Apollo needs a nonempty stereo 48 kHz, 16-bit PCM vocal.")
+    raise RuntimeError("Apollo needs a nonempty stereo 48 kHz, 16- or 24-bit PCM vocal.")
 
 
 def restore(source: Path, target: Path, *, runtime: Path, models: Path, python: Path,
@@ -208,7 +208,7 @@ def restore(source: Path, target: Path, *, runtime: Path, models: Path, python: 
     source, target = source.resolve(), target.resolve()
     if source == target:
         raise RuntimeError("Choose a separate destination for the restored vocal.")
-    frames = _vocal_frames(source)
+    original = _vocal_info(source)
 
     def observe(line: str) -> None:
         match = re.fullmatch(r"APOLLO_WINDOW (\d+) ([1-9]\d*)", line.strip())
@@ -225,8 +225,9 @@ def restore(source: Path, target: Path, *, runtime: Path, models: Path, python: 
         run([str(_worker_python(runtime)), "-B", str(Path(__file__).resolve()), "--worker",
              str((models / ENGINE).resolve()), str(source), str(pending)], cwd=Path(scratch),
             env=_worker_env(env), stop=stop, label="Apollo vocal restoration", observe=observe)
-        if _vocal_frames(pending) != frames:
-            raise RuntimeError("Apollo did not preserve the original vocal timing.")
+        restored = _vocal_info(pending)
+        if (restored.frames, restored.subtype) != (original.frames, original.subtype):
+            raise RuntimeError("Apollo did not preserve the original vocal timing or precision.")
         _check_cancelled(stop)
         pending.replace(target)
     report("restoration", 100, "Vocal restoration is ready")
@@ -301,7 +302,8 @@ def _worker(assets: Path, source: Path, target: Path) -> None:
 
     if not _assets_ready(assets):
         raise RuntimeError("The Apollo source or checkpoint did not pass verification.")
-    frames = _vocal_frames(source)
+    original = _vocal_info(source)
+    frames = original.frames
     audio, _ = sf.read(source, dtype="float32", always_2d=True)
     if audio.shape != (frames, 2) or not np.isfinite(audio).all():
         raise RuntimeError("AKUSTIA_NONFINITE_WAVE: Apollo encountered invalid source samples.")
@@ -333,7 +335,7 @@ def _worker(assets: Path, source: Path, target: Path) -> None:
     if peak > ceiling:
         output *= ceiling / peak
         print("APOLLO_HEADROOM", flush=True)
-    sf.write(target, output, RATE, subtype="PCM_16")
+    sf.write(target, output, RATE, subtype=original.subtype)
 
 
 if __name__ == "__main__":

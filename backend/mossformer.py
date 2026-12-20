@@ -107,7 +107,7 @@ def run_worker(runtime, models, kind, source, target, report, stop, env):
     def progress(line):
         line = line.strip()
         if line == "RESTORATION_PRESERVED_SECTION":
-            report(stage, None, "Original audio was kept in sections without a usable restoration crossover.")
+            report(stage, None, "Kept the original audio where there was no useful frequency band to restore.")
         elif match := re.fullmatch(r"WINDOW (\d+) (\d+)", line):
             number, total = map(int, match.groups())
             report(stage, min(99, number * 100 // total), f"{operation}: section {number} of {total}.")
@@ -131,7 +131,8 @@ def restoration_cutoff(audio):
     if not np.isfinite(energy[-1]) or energy[-1] <= 0:
         return None
     cutoff = float(frequencies[energy.searchsorted(.9996 * energy[-1])])
-    return cutoff if 0 < cutoff < RATE / 2 else None
+    # There is little meaningful detail to reconstruct on an already wideband source.
+    return cutoff if 0 < cutoff < 18_000 else None
 
 
 def restore_bandwidth(audio, estimate, cutoff):
@@ -174,14 +175,11 @@ def predict_model(kind, source, weights, torch):
     from clearvoice.models.mossformer2_sr.mossformer2_sr_wrapper import MossFormer2_SR_48K
     config_data = json.loads((config / "MossFormer2_SR_48K.json").read_text(encoding="utf-8"))
     settings = Namespace(**config_data)
-    model = MossFormer2_SR_48K(settings)
-    analysis = load(model.model_m, "last_best_checkpoint_m.pt", "mossformer")
-    generator = load(model.model_g, "last_best_checkpoint_g.pt", "generator")
-    generator.remove_weight_norm()
+    analysis = generator = None
     reported_preservation = False
 
     def restore(audio):
-        nonlocal reported_preservation
+        nonlocal analysis, generator, reported_preservation
         cutoff = restoration_cutoff(audio)
         if cutoff is None:
             # Silence, DC-only or full-band input has no valid reconstruction boundary.
@@ -189,6 +187,11 @@ def predict_model(kind, source, weights, torch):
                 print("RESTORATION_PRESERVED_SECTION", flush=True)
                 reported_preservation = True
             return audio
+        if generator is None:
+            model = MossFormer2_SR_48K(settings)
+            analysis = load(model.model_m, "last_best_checkpoint_m.pt", "mossformer")
+            generator = load(model.model_g, "last_best_checkpoint_g.pt", "generator")
+            generator.remove_weight_norm()
         mel = get_mel(torch.from_numpy(audio[None, :]), settings)
         estimate = generator(analysis(mel)).reshape(-1).cpu().numpy()
         return restore_bandwidth(audio, estimate, cutoff)
@@ -203,7 +206,10 @@ def process(kind, source, weights, input_path, target):
 
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", "4")))
     torch.set_num_interop_threads(1)
-    audio, rate = sf.read(input_path, dtype="float32", always_2d=True)
+    with sf.SoundFile(input_path) as recording:
+        audio = recording.read(dtype="float32", always_2d=True)
+        rate = recording.samplerate
+        subtype = "PCM_24" if recording.subtype == "PCM_24" else "PCM_16"
     if rate != RATE or audio.shape[1] != 2 or not len(audio) or not np.isfinite(audio).all():
         raise ValueError("MossFormer2 needs a valid 48 kHz stereo vocal track.")
     window, overlap = (8 * RATE, 2 * RATE) if kind == "se" else (4 * RATE, RATE)
@@ -245,7 +251,7 @@ def process(kind, source, weights, input_path, target):
     peak = np.max(np.abs(output))
     if not np.isfinite(peak) or peak <= 1e-6:
         raise RuntimeError("MossFormer2 returned a silent or invalid vocal.")
-    sf.write(target, output * min(1., .98 / peak), RATE, subtype="PCM_16")
+    sf.write(target, output * min(1., .98 / peak), RATE, format="WAV", subtype=subtype)
 
 
 if __name__ == "__main__":

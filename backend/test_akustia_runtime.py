@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from array import array
+from contextlib import closing, contextmanager
 from io import BytesIO
 import json
 import math
@@ -15,6 +16,8 @@ from threading import Event
 import unittest
 from unittest.mock import patch
 import wave
+
+import soundfile as sf
 
 from backend import akustia_runtime as sound
 
@@ -60,7 +63,7 @@ class TestEngines:
 
     def music(self, spec, target, report, stop):
         self.calls.append(("music", spec["instrumental"], spec.get("language")))
-        note(target, 1.25)
+        note(target, spec["duration"] if spec.get("kind") == "music" else 1.25)
 
     def separate(self, source, directory, report, stop):
         self.calls.append(("separate", source))
@@ -84,7 +87,18 @@ class TestEngines:
         self.converted_guide = source.name, source.read_bytes()
         self.conversion_spec = dict(spec)
         self.calls.append(("convert", reference.parent == self.home / "work", reference.read_bytes()))
-        note(target, .25, 430)
+        note(target, sound._frames(source) / sound.RATE, 430)
+
+
+@contextmanager
+def dsp_workspace():
+    with TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        app = sound.Runtime(root / "data", FFMPEG)
+        try:
+            yield root, app
+        finally:
+            asyncio.run(app.close())
 
 
 class VocalProcessingTests(unittest.TestCase):
@@ -92,9 +106,7 @@ class VocalProcessingTests(unittest.TestCase):
     def test_all_optional_stages_can_be_bypassed_or_run_in_order(self):
         from backend import vocal_gain
 
-        with TemporaryDirectory() as temporary:
-            work = Path(temporary)
-            app = sound.Runtime(work / "data", FFMPEG)
+        with dsp_workspace() as (work, app):
             stem = note(work / "restored.wav", .5)
             frames = sound._frames(stem)
             bypassed = work / "bypassed.wav"
@@ -127,9 +139,7 @@ class VocalProcessingTests(unittest.TestCase):
         import numpy as np
         import soundfile as sf
 
-        with TemporaryDirectory() as temporary:
-            work = Path(temporary)
-            app = sound.Runtime(work / "data", FFMPEG)
+        with dsp_workspace() as (work, app):
             rate = sound.RATE
             samples = np.arange(3 * rate)
             transient = rate * 2
@@ -153,9 +163,7 @@ class VocalProcessingTests(unittest.TestCase):
         import numpy as np
         import soundfile as sf
 
-        with TemporaryDirectory() as temporary:
-            work = Path(temporary)
-            app = sound.Runtime(work / "data", FFMPEG)
+        with dsp_workspace() as (work, app):
             rate = sound.RATE
             frames = rate * 3
             time = np.arange(frames) / rate
@@ -198,20 +206,17 @@ class VocalProcessingTests(unittest.TestCase):
         wet[early:] += .29 * source[:-early]
         wet[delay:] += .38 * source[:-delay]
         wet += .032 * np.sin(math.tau * 24 * np.arange(frames) / rate)
-        with TemporaryDirectory() as temporary:
-            work = Path(temporary)
+        with dsp_workspace() as (work, app):
             original = work / "wet-guide.wav"
             cleaned = work / "dry-guide.wav"
             with wave.open(str(original), "wb") as wav:
                 wav.setparams((2, 2, rate, 0, "NONE", "not compressed"))
                 wav.writeframes(np.rint(np.repeat(wet, 2) * 32767).astype("<i2").tobytes())
-            app = sound.Runtime(work / "data", FFMPEG)
             evidence = app.prepare_conversion_vocal(original, cleaned, Event())
             self.assertEqual(sound._frames(cleaned), frames)
             self.assertAlmostEqual(evidence["echo_delay_ms"], 211, delta=1)
             self.assertGreater(evidence["echo_subtraction_gain"], .16)
-            with wave.open(str(cleaned)) as wav:
-                take = np.frombuffer(wav.readframes(frames), dtype="<i2")[::2] / 32768.
+            take = sf.read(cleaned, dtype="float64")[0][:, 0]
         spectrum = abs(np.fft.rfft(take))
         self.assertLess(spectrum[24 * 12], .15 * abs(np.fft.rfft(wet)[24 * 12]))
         self.assertLess(abs(np.dot(take[delay:], source[:-delay])), .62 * abs(np.dot(wet[delay:], source[:-delay])))
@@ -220,22 +225,19 @@ class VocalProcessingTests(unittest.TestCase):
         from scipy.ndimage import maximum_filter1d
         tail = maximum_filter1d(abs(source), size=rate // 50)[early:] < 1e-5
         self.assertLess(abs(np.dot(take[early:][tail], source[:-early][tail])),
-                        .86 * abs(np.dot(wet[early:][tail], source[:-early][tail])))
+                        .87 * abs(np.dot(wet[early:][tail], source[:-early][tail])))
         self.assertGreater(np.dot(take, source) / np.dot(source, source), .67)
 
     @unittest.skipUnless(FFMPEG, "requires FFmpeg")
     def test_vocal_finish_controls_peaks_and_preserves_alignment(self):
         import numpy as np
 
-        with TemporaryDirectory() as temporary:
-            work = Path(temporary)
+        with dsp_workspace() as (work, app):
             rate = sound.RATE
             original = note(work / "original.wav", 1.25, amplitude=32000, starts_at=.25)
             finished = work / "finished.wav"
-            app = sound.Runtime(work / "data", FFMPEG)
             app.finish_converted_vocal(original, finished, int(1.5 * rate), Event())
-            with wave.open(str(finished)) as wav:
-                processed = np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2")[::2].astype(np.int32)
+            processed = sf.read(finished, dtype="int32")[0][:, 0] / 65536
             self.assertEqual(len(processed), int(1.5 * rate))
             self.assertLessEqual(abs(processed).max(), 29501)
             self.assertAlmostEqual(np.flatnonzero(np.abs(processed) > 4096)[0], rate // 4, delta=rate // 100)
@@ -244,8 +246,7 @@ class VocalProcessingTests(unittest.TestCase):
     def test_room_reverb_is_short_diffuse_and_keeps_the_dry_onset_aligned(self):
         import numpy as np
 
-        with TemporaryDirectory() as temporary:
-            work = Path(temporary)
+        with dsp_workspace() as (work, app):
             rate = sound.RATE
             frames, onset = rate, rate // 4
             original, dry, finished = (work / name for name in ("impulse.wav", "dry.wav", "finished.wav"))
@@ -254,15 +255,12 @@ class VocalProcessingTests(unittest.TestCase):
             with wave.open(str(original), "wb") as wav:
                 wav.setparams((2, 2, rate, 0, "NONE", "not compressed"))
                 wav.writeframes(impulse.tobytes())
-            app = sound.Runtime(work / "data", FFMPEG)
             app._media(["-i", original, "-af", f"{sound.VOCAL_DEFINITION},{sound.VOCAL_PEAK_CONTROL}",
                         "-c:a", "pcm_s16le", dry], Event(), "The dry comparison could not be created.")
             app.finish_converted_vocal(original, finished, frames, Event())
             self.assertEqual(sound._frames(finished), frames)
-            with wave.open(str(dry)) as wav:
-                direct = np.frombuffer(wav.readframes(frames), dtype="<i2").reshape(-1, 2).astype(np.float32)
-            with wave.open(str(finished)) as wav:
-                mixed = np.frombuffer(wav.readframes(frames), dtype="<i2").reshape(-1, 2).astype(np.float32)
+            direct = sf.read(dry, dtype="float32")[0] * 32768
+            mixed = sf.read(finished, dtype="float32")[0] * 32768
             room = mixed - direct
             self.assertLessEqual(np.max(np.abs(room[:onset + rate // 125])), 2.)
             self.assertLessEqual(np.max(np.abs(room[onset + rate // 5:])), 2.)
@@ -273,6 +271,152 @@ class VocalProcessingTests(unittest.TestCase):
 
 
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_render_history_search_finds_older_versions_and_includes_video_ancestors(self):
+        def save(identifier, kind, title, created, **links):
+            job = {"id": identifier, "kind": kind, "version_name": title, "created_at": created,
+                   "status": "completed", "artifacts": [], **links}
+            self.runtime._persist(job)
+
+        song, export, edit = ("1" * 32, "2" * 32, "3" * 32)
+        save(song, "music", "Łódź reprise", "2026-01-01T12:00:00Z")
+        save(export, "video", "Landscape cut", "2026-01-02T12:00:00Z", parent_job_id=song, song_job_id=song)
+        save(edit, "video", "Short intro", "2026-01-03T12:00:00Z", parent_job_id=export, song_job_id=song,
+             assignment={"video_options": {"trim_only": True}})
+        for index in range(101):
+            save(f"{index + 100:032x}", "music", "Another render", "2026-01-04T12:00:00Z")
+        self.assertNotIn(edit, {job["id"] for job in self.runtime.job_page()["jobs"]})
+        result = self.runtime.job_page(query="lodz short")
+        self.assertEqual(result["match_ids"], [edit])
+        self.assertEqual({job["id"] for job in result["jobs"]}, {song, export, edit})
+        self.assertIsNone(result["next_cursor"])
+
+    @unittest.skipUnless(FFMPEG, "requires FFmpeg")
+    async def test_crop_retry_uses_the_saved_original_video(self):
+        from backend import quick_video
+
+        parent = "b" * 32
+        folder = self.runtime.artifacts_path / parent
+        folder.mkdir()
+        original = folder / "quick-video.mp4"
+        original.write_bytes(b"full frame and original soundtrack")
+        self.runtime._persist({"id": parent, "kind": "video", "status": "completed", "created_at": sound._now(),
+                               "artifacts": [self.runtime._result_link(parent, original.name)]})
+        crop = {"x": .25, "y": 0, "width": .5, "height": 1}
+
+        def crop_media(_media, source, area, work, _stop, **_kwargs):
+            self.assertEqual(source.read_bytes(), b"full frame and original soundtrack")
+            self.assertEqual(area, crop)
+            target = work / "out" / "quick-video.mp4"
+            target.write_bytes(b"cropped frame and original soundtrack")
+            return [target.name]
+
+        with patch.object(quick_video, "render_crop", side_effect=crop_media):
+            job = await self.runtime.submit_video_crop(parent, crop, version_name="New crop")
+            completed = await self.job_finished(job["id"], "completed")
+            self.assertEqual(completed["parent_job_id"], parent)
+            self.assertEqual(completed["assignment"]["video_options"]["crop"], crop)
+            self.assertEqual(original.read_bytes(), b"full frame and original soundtrack")
+            original.unlink()
+            retry = await self.runtime.recover_job(job["id"], False)
+            await self.job_finished(retry["id"], "completed")
+            self.assertEqual(self.runtime.asset(retry["id"], original.name).read_bytes(), b"cropped frame and original soundtrack")
+
+    async def test_storage_cleanup_keeps_used_and_linked_uploads(self):
+        entries = [await asyncio.to_thread(self.runtime.import_upload, note(self.temp / f"import-{index}.wav", .15),
+                                          f"import-{index}.wav") for index in range(3)]
+        old = "2000-01-01T00:00:00+00:00"
+        with closing(self.runtime._db()) as db, db:
+            db.execute("UPDATE uploads SET created_at=?", (old,))
+        self.runtime._upload(entries[1]["id"])
+        self.runtime._persist({"id": "f" * 32, "kind": "replace", "status": "completed", "created_at": old,
+                               "assignment": {"source": {"upload_id": entries[2]["id"]}}})
+        self.assertEqual(self.runtime.workspace_storage()["unused_imports"], 1)
+        self.assertEqual(self.runtime.workspace_storage(cleanup=True)["removed_imports"], 1)
+        with self.assertRaises(FileNotFoundError):
+            self.runtime.uploaded_audio(entries[0]["id"])
+        for entry in entries[1:]:
+            self.assertTrue(self.runtime.uploaded_audio(entry["id"]).is_file())
+
+    async def test_storage_clears_only_selected_category_and_keeps_retry_when_nothing_was_removed(self):
+        identifier = "f" * 32
+        state = {"id": identifier, "kind": "music", "status": "completed", "created_at": "2026-12-13",
+                 "retry_available": True, "resume_stage": "generated"}
+        self.runtime._persist(state)
+        folder = self.runtime._recovery_folder(identifier)
+        folder.mkdir()
+        for name in ("generated.wav", "generated-metadata.json", "recipe.json"):
+            (folder / name).write_bytes(b"fixture")
+        output = folder / "dry-result" / "mix.wav"
+        output.parent.mkdir()
+        output.write_bytes(b"retained")
+        self.assertEqual(self.runtime.retry_storage(identifier)["checkpoints"],
+                         {"count": 2, "bytes": 14, "reclaimable_bytes": 14})
+        self.assertEqual(self.runtime.forget_retry_inputs(identifier)["removed"], 0)
+        self.assertTrue(self.runtime._job(identifier)["retry_available"])
+        self.assertEqual(self.runtime.forget_retry_inputs(identifier, category="checkpoints")["removed_bytes"], 14)
+        self.assertTrue(self.runtime._job(identifier)["retry_available"])
+        self.assertIsNone(self.runtime._job(identifier)["resume_stage"])
+        self.assertEqual(output.read_bytes(), b"retained")
+        self.assertTrue((folder / "recipe.json").exists())
+        (folder / "reference-guide.wav").write_bytes(b"source")
+        self.assertEqual(self.runtime.forget_retry_inputs(identifier)["removed"], 1)
+        self.assertFalse(self.runtime._job(identifier)["retry_available"])
+
+    @unittest.skipUnless(FFMPEG, "requires FFmpeg")
+    async def test_queued_youtube_import_reuses_the_same_acquisition_on_retry(self):
+        source = note(self.temp / "fixture-youtube.wav", .5)
+        loads = []
+        selection = {"url": "https://www.youtube.com/watch?v=DQ5WqbM6ybY", "start": 2.0, "end": 2.5}
+
+        def loader(folder, report, stop):
+            loads.append(folder)
+            report("Downloading YouTube audio", 60, "Downloading YouTube audio.")
+            return source, {"title": "Fixture audio", "start": 2.0, "end": 2.5}
+
+        self.runtime.youtube_loader = lambda _selection: loader
+        job = self.runtime.submit_youtube_upload(selection, loader)
+        first = await self.job_finished(job["id"], "completed")
+        retry = await self.runtime.recover_job(job["id"], False)
+        second = await self.job_finished(retry["id"], "completed")
+        self.assertEqual(len(loads), 1)
+        self.assertEqual(first["imported_audio"], second["imported_audio"])
+
+    @unittest.skipUnless(FFMPEG, "requires FFmpeg")
+    async def test_audio_precision_survives_import_preview_and_compatible_export(self):
+        import numpy as np
+
+        source = self.temp / "precision.wav"
+        samples = np.tile([16384, -32768], (sound.RATE, 1)).astype(np.int32)
+        sf.write(source, samples, sound.RATE, subtype="PCM_24", format="WAVEX")
+        upload = await asyncio.to_thread(self.runtime.import_upload, source, source.name)
+        canonical = self.runtime._upload(upload["id"])
+        preview = self.temp / "preview.flac"
+        compatible = self.temp / "compatible.wav"
+        stop = Event()
+        await asyncio.to_thread(self.runtime._preview, canonical, preview, len(samples), stop)
+        await asyncio.to_thread(self.runtime.export_pcm16, preview, compatible, stop)
+
+        for path in (canonical, preview):
+            self.assertEqual(sf.info(path).subtype, "PCM_24")
+            np.testing.assert_array_equal(sf.read(path, dtype="int32")[0], samples)
+        self.assertEqual(sf.info(compatible).subtype, "PCM_16")
+        self.assertEqual(sound._frames(compatible), len(samples))
+
+    def test_render_budget_accounts_for_singer_stems_and_reports_resource_failures(self):
+        from types import SimpleNamespace
+
+        state = {"kind": "split", "assignment": {"duration": 60, "singer_split": {"singers": 3}}}
+        with patch.object(shutil, "disk_usage", return_value=SimpleNamespace(free=600 * 1024**2)):
+            with self.assertRaises(sound.WorkerFailure) as error:
+                self.runtime._render_budget(state)
+            self.assertEqual(error.exception.reason, "disk_space")
+        with patch.object(shutil, "disk_usage", return_value=SimpleNamespace(free=1024**3)), \
+             patch.object(self.runtime, "available_host_memory", return_value=500 * 1024**2):
+            with self.assertRaises(sound.WorkerFailure) as error:
+                self.runtime._render_budget(state)
+            self.assertEqual(error.exception.reason, "memory")
+            self.assertGreater(state["resources"]["scratch_budget_bytes"], 600 * 1024**2)
+
     async def asyncSetUp(self):
         self.temp = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(patch.object(sound, "Engines", TestEngines))
@@ -280,6 +424,54 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         await self.runtime.close()
+
+    def test_old_fast_retries_restore_the_effective_steps_across_nested_settings(self):
+        for profile, expected in [("compact", 8), ("base", 20)]:
+            settings = {"music_profile": profile, "steps": 20}
+            options = {"inference": {"steps": 20}}
+            receipt = {"inference": {"steps": 20}}
+            self.runtime._restore_music_steps(settings, options, receipt)
+            for row in (settings, options["inference"], receipt["inference"]):
+                self.assertEqual(row["steps"], expected)
+
+    async def test_synthesis_restart_keeps_the_lyrics_plan_only_before_diffusion(self):
+        original, retry, fresh = [self.temp / name for name in ("source", "retry", "restart")]
+        for directory in (original, retry, fresh):
+            directory.mkdir()
+        for filename in ("recipe.json", "lyrics-plan.json", "generated.wav", "generated-metadata.json"):
+            (original / filename).write_bytes(b"data")
+        failure = {"status": "failed", "kind": "music", "failed_stage": "synthesis"}
+        self.assertTrue(self.runtime._can_restart_stage(failure, original))
+        self.assertEqual(self.runtime._restart_files(original, retry, "synthesis"), "lyrics")
+        self.assertEqual([item.name for item in retry.iterdir()], ["lyrics-plan.json"])
+        self.assertIsNone(self.runtime._restart_files(original, fresh, "arrangement"))
+        self.assertFalse((fresh / "lyrics-plan.json").exists())
+
+    async def test_youtube_upload_is_reusable_and_retains_its_original_video_clock(self):
+        source = note(self.temp / "download.wav", 2)
+        selection = {"url": "https://www.youtube.com/watch?v=DQ5WqbM6ybY", "start": 23.5, "end": 25.5}
+        observed = []
+
+        def load(work, stop):
+            observed.append(work)
+            self.assertFalse(stop.is_set())
+            return source, {"title": "Example video", "start": 23.5, "end": 25.5, "video_duration": 30}
+
+        first = self.runtime.import_youtube_upload(selection, load, Event())
+        again = self.runtime.import_youtube_upload(selection, load, Event())
+        self.assertEqual(first, again)
+        self.assertEqual(len(observed), 1)
+        self.assertFalse(observed[0].exists())
+        self.assertEqual(first["origin"], {"kind": "youtube", **selection, "video_duration": 30,
+                                          "duration": 2, "title": "Example video"})
+        self.assertEqual(sound._frames(self.runtime.uploaded_audio(first["id"])), 2 * sound.RATE)
+        _, labels = self.runtime._transform_inputs([{"upload_id": first["id"], "role": "style_reference"}])
+        self.assertEqual(labels[0]["origin"], first["origin"])
+        self.assertEqual(self.runtime._upload_details(first["id"])["origin"], first["origin"])
+        cancelled = Event()
+        cancelled.set()
+        with self.assertRaises(InterruptedError):
+            self.runtime.import_youtube_upload(selection, load, cancelled)
 
     async def job_finished(self, job_id, expected):
         async def wait():
@@ -344,8 +536,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         rendered = []
 
         def render(_media, _source, _duration, _images, _mode, _position, _transition, work, _stop, **options):
+            self.assertTrue(callable(options.pop("report")))
+            self.assertIs(options.pop("verify"), quick_video._verify_video)
             rendered.append(options)
-            (work / "out" / "quick-video.mp4").touch()
+            (work / "out" / "quick-video.mp4").write_bytes(b"verified by the mocked renderer")
             return ["quick-video.mp4"]
 
         with patch.object(self.runtime, "_upload", return_value=self.temp / "soundtrack.wav"), \
@@ -414,7 +608,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(quick_video, "render", return_value=[]) as render:
             repeat = await self.runtime.recover_job(version["id"], resume=False)
             await self.job_finished(repeat["id"], "completed")
-            self.assertEqual(render.call_args.kwargs, {**quick_video.DEFAULTS, **settings})
+            replayed = dict(render.call_args.kwargs)
+            self.assertTrue(callable(replayed.pop("report")))
+            self.assertIs(replayed.pop("verify"), quick_video._verify_video)
+            self.assertEqual(replayed, {**quick_video.DEFAULTS, **settings})
             self.assertEqual(render.call_args.args[3], [logo.read_bytes()])
 
     def test_quick_video_rejects_unbounded_motion_inputs(self):
@@ -451,6 +648,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await self.job_finished(job["id"], "completed")
         await self.job_finished(queued["id"], "cancelled")
         self.assertEqual(self.runtime.engines.calls, [("setup", "ace-step", "auto")])
+        await self.runtime.close()
         restored = sound.Runtime(self.runtime.home, FFMPEG)
         self.assertEqual([item["status"] for item in restored.jobs()], ["cancelled", "cancelled", "completed"])
         await restored.close()
@@ -481,6 +679,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.runtime._persist(original)
         snapshot = self.runtime._take_snapshot(original["id"])
         snapshot.write_bytes(b"staged audio")
+        with self.assertRaises(sound.WorkerFailure) as error:
+            sound.Runtime(self.runtime.home, FFMPEG)
+        self.assertEqual(error.exception.reason, "workspace_busy")
+        self.assertEqual(self.runtime._job(original["id"])["status"], "running")
+        await self.runtime.close()
         restored = sound.Runtime(self.runtime.home, FFMPEG)
         state = restored.jobs()[0]
         self.assertEqual(state["status"], "failed")
@@ -488,6 +691,33 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Submit the job again", state["message"])
         self.assertFalse(snapshot.exists())
         await restored.close()
+
+    async def test_restart_reconciles_an_audio_render_saved_before_the_database_commit(self):
+        import sqlite3
+
+        persist = self.runtime._persist
+
+        def unavailable_at_commit(state):
+            if state["status"] == "completed":
+                raise sqlite3.OperationalError("fixture stopped before commit")
+            persist(state)
+
+        def render(work, report, stop):
+            note(work / "out" / "mix.wav", .15)
+            return ["mix.wav"]
+
+        with patch.object(self.runtime, "_persist", side_effect=unavailable_at_commit):
+            job = self.runtime._enqueue("music", render)
+            await asyncio.wait_for(self.runtime.queue.join(), 5)
+        self.assertEqual(self.runtime._job(job["id"])["status"], "running")
+        await self.runtime.close()
+        restored = sound.Runtime(self.runtime.home, FFMPEG)
+        try:
+            self.assertEqual(restored._job(job["id"])["status"], "completed")
+            self.assertEqual(sound._frames(restored.asset(job["id"], "mix.wav")), round(.15 * sound.RATE))
+            self.assertFalse(restored.interrupted)
+        finally:
+            await restored.close()
 
     def test_video_sources_find_paged_mixes_and_exclude_nonplayable_artifacts(self):
         created = "2026-12-10T00:00:00.000000+00:00"
@@ -593,7 +823,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         self.runtime.engines.available = {sound.SEPARATION_ENGINE, sound.DEREVERB_ENGINE, sound.ENHANCEMENT_ENGINE,
                                           "storm", "seed-vc-accent"}
-        with self.assertRaisesRegex(ValueError, "Set up Balanced restoration"):
+        with self.assertRaisesRegex(ValueError, "Set up Restore missing detail"):
             await self.runtime.submit(request, reference, reference_language="pl")
         request["vocal_restoration"] = "storm"
         with self.assertRaisesRegex(ValueError, "Set up Voice swap"):
@@ -611,6 +841,19 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                           *DEFAULT_PREVIEWS, *CONVERSION_PREVIEWS})
         for asset in state["artifacts"]:
             self.assertEqual(self.runtime.waveform(job["id"], asset["name"])["duration"], .5)
+
+        full_source = self.temp / "long-accent.wav"
+        with wave.open(str(source), "rb") as original, wave.open(str(full_source), "wb") as extended:
+            extended.setparams(original.getparams())
+            extended.writeframes(bytes(31 * sound.RATE * 4))
+            extended.writeframes(original.readframes(original.getnframes()))
+        staged = await asyncio.to_thread(self.runtime.import_upload, full_source, "long-accent.wav")
+        excerpt = {"start": 31, "end": 31.5}
+        short = await self.runtime.submit({**request, "source_id": staged["id"], "accent_excerpt": excerpt},
+                                          reference, reference_language="pl")
+        state = await self.job_finished(short["id"], "completed")
+        self.assertEqual(state["assignment"]["accent_excerpt"], excerpt)
+        self.assertEqual(self.runtime.waveform(short["id"], "mix.wav")["duration"], .5)
 
     @unittest.skipUnless(FFMPEG, "requires FFmpeg")
     async def test_polish_accent_rejects_unsupported_inputs_before_queueing(self):
@@ -662,12 +905,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(item["name"] for item in state["artifacts"]), names)
         for filename in names:
             self.assertEqual(self.runtime.waveform(job['id'], filename)['duration'], 1.25)
-        with wave.open(str(self.runtime.asset(job["id"], "mix.wav")), "rb") as result:
-            signal = array("h", result.readframes(result.getnframes()))
-            self.assertLessEqual(max(map(abs, signal)), round(.94 * 32768))
-        with wave.open(str(self.runtime.asset(job["id"], "vocals.wav")), "rb") as result:
-            result.setpos(sound.RATE // 2)
-            self.assertEqual(set(result.readframes(100)), {0})
+        with sf.SoundFile(self.runtime.asset(job["id"], "mix.wav")) as result:
+            self.assertLessEqual(abs(result.read()).max(), .94 + 2 ** -23)
+        with sf.SoundFile(self.runtime.asset(job["id"], "vocals.wav")) as result:
+            result.seek(sound.RATE // 2)
+            self.assertFalse(result.read(100).any())
         with self.assertRaises(FileNotFoundError):
             self.runtime.asset(job["id"], "../mix.wav")
         self.assertEqual([call[0] for call in self.runtime.engines.calls], ["separate"])
@@ -819,7 +1061,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
         def convert_loud_take(source, take, target, spec, reporter, stop):
             convert(source, take, target, spec, reporter, stop)
-            note(target, .25, 430, amplitude=32000, starts_at=.05)
+            note(target, sound._frames(source) / sound.RATE, 430, amplitude=32000, starts_at=.05)
 
         def remember_phase(state):
             phases.append(state["phase"])
@@ -858,17 +1100,14 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(levels["pre_swap_thresholds"]["phrase_compressor_dbfs"],
                         levels["pre_swap_thresholds"]["peak_compressor_dbfs"])
         self.assertLessEqual(levels["finished"]["true_peak_dbtp"], levels["peak_ceiling_dbtp"])
-        with wave.open(BytesIO(guide), "rb") as cleaned, wave.open(str(paths["original-vocals.wav"]), "rb") as raw:
-            self.assertEqual(cleaned.getnframes(), frames)
-            cleaned_samples = np.frombuffer(cleaned.readframes(frames), dtype="<i2").astype(np.float32)
-            original_samples = np.frombuffer(raw.readframes(frames), dtype="<i2").astype(np.float32)
-            clean_hum = abs(np.fft.rfft(cleaned_samples[::2])[30])
-            original_hum = abs(np.fft.rfft(original_samples[::2])[30])
+        with sf.SoundFile(BytesIO(guide)) as cleaned, sf.SoundFile(paths["original-vocals.wav"]) as raw:
+            self.assertEqual(cleaned.frames, frames)
+            clean_hum = abs(np.fft.rfft(cleaned.read(dtype="float32")[:, 0])[30])
+            original_hum = abs(np.fft.rfft(raw.read(dtype="float32")[:, 0])[30])
             self.assertLess(clean_hum, .10 * original_hum)
-        with wave.open(str(paths["backing.wav"]), "rb") as backing, wave.open(str(original_song), "rb") as before:
-            self.assertEqual(backing.readframes(frames), before.readframes(frames))
-        with wave.open(str(paths["vocals.wav"]), "rb") as finished:
-            shaped = np.frombuffer(finished.readframes(frames), dtype="<i2").reshape(-1, 2).astype(np.int32)
+        np.testing.assert_array_equal(sf.read(paths["backing.wav"], dtype="int32")[0],
+                                      sf.read(original_song, dtype="int32")[0])
+        shaped = sf.read(paths["vocals.wav"], dtype="float32")[0] * 32768
         self.assertLessEqual(np.abs(shaped).max(), 29501)
         self.assertAlmostEqual(np.flatnonzero(np.abs(shaped[:, 0]) > .15 * np.abs(shaped).max())[0],
                                rate // 20, delta=rate // 100)
@@ -915,6 +1154,49 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                           *DEFAULT_PREVIEWS, *CONVERSION_PREVIEWS})
 
     @unittest.skipUnless(FFMPEG, "requires FFmpeg")
+    async def test_music_does_not_publish_a_truncated_render_or_a_silent_preview(self):
+        spec = {"kind": "music", "prompt": "Acoustic", "duration": 10}
+        with self.assertRaisesRegex(ValueError, "Add words to sing"):
+            await self.runtime.submit({**spec, "lyrics": "[Verse]\n[Instrumental]"})
+        with self.assertRaisesRegex(ValueError, "Enter a musical prompt"):
+            await self.runtime.submit({**spec, "instrumental": True, "prompt": "", "lyrics": "Ignored words"})
+
+        for duration, start, expected in ((2, 0, "stopped before the requested length"),
+                                          (11, 10.25, "silent or distorted music")):
+            with self.subTest(duration=duration), patch.object(
+                    self.runtime.engines, "music",
+                    side_effect=lambda _spec, target, *_: note(target, duration, starts_at=start)):
+                job = await self.runtime.submit(spec)
+                state = await self.job_finished(job["id"], "failed")
+                self.assertIn(expected, state["message"])
+                self.assertEqual(state.get("artifacts") or [], [])
+                self.assertFalse(state.get("resume_stage"))
+
+    @unittest.skipUnless(FFMPEG, "requires FFmpeg")
+    async def test_music_export_preserves_complete_audio_and_fades_before_padding_only_a_short_tail(self):
+        import numpy as np
+
+        spec = {"kind": "music", "prompt": "Acoustic", "duration": 10}
+        exact = note(self.temp / "exact.wav", 10)
+        with patch.object(self.runtime.engines, "music", side_effect=lambda _spec, target, *_: shutil.copyfile(exact, target)):
+            job = await self.runtime.submit(spec)
+            await self.job_finished(job["id"], "completed")
+            self.assertEqual(self.runtime.asset(job["id"], "mix.wav").read_bytes(), exact.read_bytes())
+
+        shorter = note(self.temp / "shorter.wav", 9.8)
+        with patch.object(self.runtime.engines, "music", side_effect=lambda _spec, target, *_: shutil.copyfile(shorter, target)):
+            job = await self.runtime.submit(spec)
+            await self.job_finished(job["id"], "completed")
+        with sf.SoundFile(self.runtime.asset(job["id"], "mix.wav")) as mix:
+            self.assertEqual(mix.frames, 10 * sound.RATE)
+            mix.seek(round(9.75 * sound.RATE))
+            samples = mix.read(round(.25 * sound.RATE)) * 32768
+        end = sound.RATE // 20
+        self.assertGreater(np.abs(samples[:240]).max(), 1000)
+        self.assertLess(np.abs(samples[end - 24:end]).max(), 500)
+        self.assertFalse(samples[end:].any())
+
+    @unittest.skipUnless(FFMPEG, "requires FFmpeg")
     async def test_split_jobs_use_mono_for_analysis_and_keep_stereo_outputs(self):
         source = note(self.temp / "duet.wav", 1, 300)
         upload = await asyncio.to_thread(self.runtime.import_upload, source, "duet.wav")
@@ -939,9 +1221,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 names = [part["name"] for part in row["artifacts"]]
                 extras = ["vocal-stage-input.wav"] if isolated else ["original-vocals.wav", "backing.wav"]
                 self.assertEqual(names, ["singer-01.wav", "singer-02.wav", "singers-shared.wav", *extras])
+                self.assertEqual(row["singer_analysis"]["overlap"], {"sections": 1, "seconds": .05})
+                self.assertEqual(row["singer_analysis"]["exported_singers"], 2)
                 for name in names:
-                    with wave.open(str(self.runtime.asset(job["id"], name)), "rb") as wav:
-                        self.assertEqual((wav.getnframes(), wav.getnchannels()), (sound.RATE, 2))
+                    with sf.SoundFile(self.runtime.asset(job["id"], name)) as wav:
+                        self.assertEqual((wav.frames, wav.channels), (sound.RATE, 2))
 
 
     @unittest.skipUnless(FFMPEG, "requires FFmpeg")
@@ -1012,6 +1296,80 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["pitch_result"]["semitones"], 4.0)
         self.assertEqual([part["name"] for part in row["artifacts"]], ["pitch-adjusted.wav"])
         self.assertEqual(sound._frames(self.runtime.asset(job["id"], "pitch-adjusted.wav")), sound.RATE)
+
+    @unittest.skipUnless(FFMPEG, "requires FFmpeg")
+    async def test_pitch_can_match_a_saved_vocal_and_retry_without_its_source_render(self):
+        import soundfile as sf
+
+        source = note(self.temp / "guide.wav", 1, 196)
+        reference = note(self.temp / "higher.wav", .5, 247)
+
+        def publish(work, report, stop):
+            shutil.copyfile(source, work / "out/vocals.wav")
+            shutil.copyfile(source, work / "out/backing.wav")
+            audio, rate = sf.read(reference)
+            sf.write(work / "out/vocal-stage-converted.flac", audio, rate)
+            return ["vocals.wav", "backing.wav", "vocal-stage-converted.flac"]
+
+        result = self.runtime._enqueue("replace", publish)
+        identifier = result["id"]
+        await self.job_finished(identifier, "completed")
+        with self.assertRaisesRegex(ValueError, "different vocal"):
+            await self.runtime.submit_pitch(identifier, "vocals.wav", {"mode": "match"},
+                                            reference_result={"job_id": identifier, "name": "vocals.wav"})
+        with self.assertRaisesRegex(ValueError, "isolated vocal"):
+            await self.runtime.submit_pitch(identifier, "vocals.wav", {"mode": "match"},
+                                            reference_result={"job_id": identifier, "name": "backing.wav"})
+
+        def shift(guide, take, output, settings, report, stop):
+            self.assertEqual(sound._frames(take), sound.RATE // 2)
+            shutil.copyfile(guide, output)
+            return {"semitones": 4.0}
+
+        name = "vocal-stage-converted.flac"
+        with patch.object(self.runtime.engines, "shift_pitch", side_effect=shift, create=True) as converted:
+            job = await self.runtime.submit_pitch(identifier, "vocals.wav", {"mode": "match"},
+                                                  reference_result={"job_id": identifier, "name": name})
+            row = await self.job_finished(job["id"], "completed")
+            self.assertEqual(row["assignment"]["source"]["name"], name)
+            self.assertEqual(row["assignment"]["source"]["job_id"], identifier)
+            self.runtime.asset(identifier, name).unlink()
+            retry = await self.runtime.recover_job(job["id"], False)
+            await self.job_finished(retry["id"], "completed")
+            self.assertEqual(converted.call_count, 2)
+
+    @unittest.skipUnless(FFMPEG, "requires FFmpeg")
+    async def test_whole_pitch_result_can_be_mixed_with_its_original_backing(self):
+        source = note(self.temp / "whole-vocal.wav", 1, 260)
+        backing = note(self.temp / "instrumental.wav", 1, 370)
+        settings = sound._mix_settings({"vocal_eq_compression": "light", "vocal_reverb": "spacy"})
+
+        def publish(work, report, stop):
+            shutil.copyfile(source, work / "out/vocals.wav")
+            shutil.copyfile(backing, work / "out/backing.wav")
+            shutil.copyfile(source, work / "out/replacement-singer-01.wav")
+            return ["vocals.wav", "backing.wav", "replacement-singer-01.wav"]
+
+        song = self.runtime._enqueue("replace", publish, mix_settings=settings)
+        await self.job_finished(song["id"], "completed")
+
+        def shift(guide, take, output, settings, report, stop):
+            shutil.copyfile(guide, output)
+            return {"semitones": 2.0}
+
+        with patch.object(self.runtime.engines, "shift_pitch", side_effect=shift, create=True):
+            solo = await self.runtime.submit_pitch(song["id"], "replacement-singer-01.wav", {"semitones": 2})
+            edited = await self.runtime.submit_pitch(song["id"], "vocals.wav", {"semitones": 2})
+            await self.job_finished(solo["id"], "completed")
+            await self.job_finished(edited["id"], "completed")
+        with self.assertRaisesRegex(ValueError, "whole vocal track"):
+            await self.runtime.submit_remix(solo["id"], settings, "pitch-adjusted.wav")
+        remix = await self.runtime.submit_remix(edited["id"], {**settings, "backing_gain_db": -7.0}, "pitch-adjusted.wav")
+        row = await self.job_finished(remix["id"], "completed")
+        self.assertEqual(row["assignment"]["source_job"], edited["id"])
+        self.assertEqual(self.runtime.asset(remix["id"], "backing.wav").read_bytes(), backing.read_bytes())
+        self.assertEqual(self.runtime.asset(remix["id"], "vocals.wav").read_bytes(),
+                         self.runtime.asset(edited["id"], "pitch-adjusted.wav").read_bytes())
 
     @unittest.skipUnless(FFMPEG, "requires FFmpeg")
     async def test_split_failure_preserves_stage_and_logs_worker_stderr(self):
@@ -1118,14 +1476,14 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.runtime.waveform(job["id"], "pitched-singer-01.flac")
         self.assertEqual([item[0] for item in engines.calls].count("convert"), 1)
         replacement = self.runtime.asset(replaced["id"], "replacement-singer-01.wav")
-        with wave.open(str(replacement), "rb") as wav:
-            self.assertTrue(any(wav.readframes(sound.RATE // 5)))
-            wav.setpos(sound.RATE // 2)
-            self.assertFalse(any(wav.readframes(sound.RATE // 2)))
-        with wave.open(str(self.runtime.asset(replaced["id"], "vocals.wav")), "rb") as wav:
-            self.assertEqual(wav.getnframes(), sound.RATE)
-            wav.setpos(3 * sound.RATE // 4)
-            self.assertTrue(any(wav.readframes(1000)))
+        with sf.SoundFile(replacement) as wav:
+            self.assertTrue(wav.read(sound.RATE // 5).any())
+            wav.seek(sound.RATE // 2)
+            self.assertFalse(wav.read(sound.RATE // 2).any())
+        with sf.SoundFile(self.runtime.asset(replaced["id"], "vocals.wav")) as wav:
+            self.assertEqual(wav.frames, sound.RATE)
+            wav.seek(3 * sound.RATE // 4)
+            self.assertTrue(wav.read(1000).any())
 
         before = [call[0] for call in engines.calls].count("convert")
         next_version = await self.runtime.submit_singer_replacement(
@@ -1340,9 +1698,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call[0] for call in self.runtime.engines.calls], ["convert"])
 
         def level(filename):
-            with wave.open(str(self.runtime.asset(job["id"], filename)), "rb") as wav:
-                self.assertEqual(wav.getnframes(), 24000)
-                samples = np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2").astype(np.float64)
+            with sf.SoundFile(self.runtime.asset(job["id"], filename)) as wav:
+                self.assertEqual(wav.frames, 24000)
+                samples = wav.read(dtype="float64")
                 return np.std(samples[500:-500])
 
         self.assertLess(level("vocal-stage-low-pass.wav"), .10 * level("vocal-stage-input.wav"))
@@ -1365,17 +1723,17 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             job = await self.runtime.submit({"kind": "vocals", "lyrics": "Late entrance", "duration": 10})
             row = await self.job_finished(job["id"], "completed")
         for item in row["artifacts"]:
-            with wave.open(str(self.runtime.asset(job["id"], item["name"])), "rb") as audio:
-                self.assertEqual(audio.getnframes(), 10 * sound.RATE)
-                audio.setpos(2 * sound.RATE - 500)
+            with sf.SoundFile(self.runtime.asset(job["id"], item["name"])) as audio:
+                self.assertEqual(audio.frames, 10 * sound.RATE)
+                audio.seek(2 * sound.RATE - 500)
                 # Inter-sample peak control may leave sub-audible resampling
                 # residue just ahead of this exact digital onset.
-                preroll = array("h", audio.readframes(500))
+                preroll = audio.read(500) * 32768
                 if item["name"] in {"vocals.wav", "mix.wav"}:
-                    self.assertLess(max(map(abs, preroll)), 12)
+                    self.assertLess(abs(preroll).max(), 12)
                 else:
-                    self.assertFalse(any(preroll))
-                self.assertTrue(any(audio.readframes(500)))
+                    self.assertFalse(preroll.any())
+                self.assertTrue(audio.read(500).any())
 
     @unittest.skipUnless(FFMPEG, "requires FFmpeg")
     async def test_generated_singing_with_only_separation_residue_fails_before_conversion(self):

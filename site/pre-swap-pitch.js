@@ -1,5 +1,6 @@
 import { mixControls } from './mix-controls.js';
 import { t } from './locale.js';
+import { MASTERING_ENGINE } from './workflows.js';
 
 const byId = id => document.getElementById(id);
 
@@ -60,14 +61,16 @@ export function preSwapPitchControls(target, inputId, setupPitch, onChange) {
   };
 }
 
-export function bindPreSwapRetake({ request, refresh, localizeRequestError, getCatalog, setupPitch }) {
+export function bindPreSwapRetake({ request, refresh, localizeRequestError, getCatalog, setupPitch, setupMastering }) {
   const dialog = byId('pre-swap-pitch-dialog');
   const form = byId('pre-swap-pitch-form');
   const status = byId('pre-swap-status');
   const effect = byId('pre-swap-effect');
   const submit = form.querySelector('[type=submit]');
   const pitch = preSwapPitchControls(byId('retake-pre-swap-controls'), 'retake-pre-swap-pitch', setupPitch, update);
-  const mix = mixControls(byId('retake-mix-controls'), { setupPitch, onPitchChange: update });
+  const mix = mixControls(byId('retake-mix-controls'), {
+    setupPitch, onPitchChange: update, setupMastering, onMasteringChange: update,
+  });
   let job;
   let originalPitch = 0;
   let hasBacking = false;
@@ -80,11 +83,12 @@ export function bindPreSwapRetake({ request, refresh, localizeRequestError, getC
     const shift = pitch.read();
     const reusableMixPitch = shift === originalPitch &&
       job?.artifacts?.some(item => item.name === 'mix-pitched-vocals.wav') ? job.mix_settings?.mix_pitch : undefined;
-    mix.use({ enabled: Boolean(job), hasBacking, ready, savedPitch: reusableMixPitch });
+    mix.use({ enabled: Boolean(job), hasBacking, ready, savedPitch: reusableMixPitch,
+      masteringEngine: catalog?.engines?.[MASTERING_ENGINE] });
     effect.hidden = !Number.isFinite(shift);
     const next = t(shift === originalPitch ? 'mix.reuseConverted' : 'mix.reconvertGuide');
     if (effect.textContent !== next) effect.textContent = next;
-    submit.disabled = !job || busy || catalog?.restart_required || pitch.needsSetup() || mix.needsPitch();
+    submit.disabled = !job || busy || catalog?.restart_required || pitch.needsSetup() || mix.needsPitch() || mix.needsMastering();
   }
 
   form.addEventListener('submit', async event => {

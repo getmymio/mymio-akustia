@@ -22,3 +22,9 @@ def test_restoration_keeps_source_low_band_and_adds_generated_high_band():
     assert len(restored) == RATE
     window = slice(RATE // 4, 3 * RATE // 4)
     np.testing.assert_allclose(restored[window], (source + generated)[window], atol=.0001)
+
+
+def test_wideband_source_has_no_useful_band_to_restore():
+    time = np.arange(RATE) / RATE
+    audio = .1 * np.sin(2 * np.pi * 440 * time) + .01 * np.sin(2 * np.pi * 19500 * time)
+    assert restoration_cutoff(audio) is None

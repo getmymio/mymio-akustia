@@ -4,6 +4,7 @@ import wave
 
 import numpy as np
 import pytest
+import soundfile as sf
 
 try:
     from . import restoration_storm as storm
@@ -33,6 +34,17 @@ def test_stereo_overlap_restores_all_frames_and_shares_each_window_seed():
     np.testing.assert_allclose(result, signal, atol=1e-8)
     assert updates == [(1, 3), (2, 3), (3, 3)]
     assert seeds == [storm.SEED, storm.SEED, storm.SEED + 1, storm.SEED + 1, storm.SEED + 2, storm.SEED + 2]
+
+
+def test_speech_restoration_applies_low_band_correction_and_preserves_stereo_detail():
+    samples = np.arange(48_000) / 48_000
+    bass = .2 * np.sin(2 * np.pi * 240 * samples)
+    detail = .05 * np.sin(2 * np.pi * 11000 * samples)
+    original = np.column_stack([bass + detail, bass - detail])
+    denoised = np.column_stack([bass / 2, bass / 2])
+    output = storm.preserve_high_band(original, denoised)
+    window = slice(400, -400)
+    np.testing.assert_allclose(output[window], (original - bass[:, None] / 2)[window], atol=.0001)
 
 
 @pytest.mark.parametrize("failure", ["timing", "cancel", None])
@@ -70,7 +82,7 @@ def test_restoration_publishes_only_after_timing_and_cancel_checks(monkeypatch, 
             restore()
     else:
         assert restore() == target
-        assert storm._frames(target) == 4800
+        assert sf.info(target).frames == 4800
         assert reports[-1][:2] == ("restoration", 100)
     assert ("restoration", 50, "Restoring vocals (1 of 2)") in reports
     if failure:

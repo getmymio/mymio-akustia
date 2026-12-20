@@ -160,6 +160,7 @@ def _pitch(session, audio):
     hop = PITCH_HOP
     count = len(audio) // hop + 1
     track = np.zeros(count, dtype=np.float32)
+    confidence = np.zeros_like(track)
     for first in range(0, count, 800):
         last = min(count, first + 800)
         start = max(0, first - 45)
@@ -169,15 +170,99 @@ def _pitch(session, audio):
             continue
         scores = session.run(["salience"], {"audio": np.ascontiguousarray(y[None], dtype=np.float32)})[0][0]
         scores = scores[first - start:last - start]
+        if not len(scores):
+            continue
+        if not np.isfinite(scores).all():
+            raise RuntimeError("Pitch tracking returned invalid data.")
         bins = np.clip(scores.argmax(axis=1)[:, None] + np.arange(-4, 5), 0, 359)
         weights = np.take_along_axis(scores, bins, axis=1)
         estimate = 10 * 2 ** ((weights * cents[bins]).sum(axis=1) /
                               np.maximum(weights.sum(axis=1), 1e-8) / 1200)
-        track[first:first + len(scores)] = np.where(scores.max(axis=1) >= .20, estimate, 0)
-    return track
+        salience = np.clip(scores.max(axis=1), 0, 1)
+        track[first:first + len(scores)] = np.where(salience >= .20, estimate, 0)
+        confidence[first:first + len(scores)] = salience
+    return track, confidence
 
 
-def _render(session, audio, contour):
+def _report_voicing(track, confidence):
+    import numpy as np
+
+    voiced = track > 0
+    return {
+        "fraction": round(float(voiced.mean()), 3),
+        "median_confidence": round(float(np.median(confidence[voiced])), 3) if voiced.any() else None,
+        "p10_hz": round(float(np.percentile(track[voiced], 10)), 1) if voiced.any() else None,
+        "p90_hz": round(float(np.percentile(track[voiced], 90)), 1) if voiced.any() else None,
+    }
+
+
+def _report_contour(track, confidence, shift, measured=None):
+    import numpy as np
+
+    positions = np.linspace(0, len(track) - 1, min(len(track), 120), dtype=int)
+    ratio = 2 ** (shift / 12)
+    return [{
+        "seconds": round(int(index) * PITCH_HOP / PITCH_RATE, 3),
+        "source_hz": round(float(track[index]), 1) if track[index] else None,
+        "target_hz": round(float(track[index]) * ratio, 1) if track[index] else None,
+        **({"output_hz": round(float(measured[index]), 1) if measured[index] else None} if measured is not None else {}),
+        "confidence": round(float(confidence[index]), 3),
+    } for index in positions]
+
+
+def _measure_rendered_pitch(session, path, source_track):
+    """Check representative voiced sections without keeping a second full recording in memory."""
+    import numpy as np
+    import soundfile as sf
+
+    track = np.zeros_like(source_track)
+    sampled = np.zeros(len(track), dtype=bool)
+    window = 8 * PITCH_RATE // PITCH_HOP
+    with sf.SoundFile(path) as recording:
+        cuts = np.linspace(0, len(track), 4 if len(track) > window else 2, dtype=int)
+        for start, end in zip(cuts, cuts[1:]):
+            first = max(range(start, end, window),
+                        key=lambda index: np.count_nonzero(source_track[index:min(end, index + window)]))
+            if not source_track[first:min(end, first + window)].any():
+                continue
+            sample_rate = recording.samplerate
+            recording.seek(first * PITCH_HOP * sample_rate // PITCH_RATE)
+            frames = (min(end, first + window) - first) * PITCH_HOP * sample_rate // PITCH_RATE
+            section = recording.read(frames, dtype="float32", always_2d=True)
+            if len(section) < sample_rate // 10:
+                continue
+            tracking, _ = _channel_layout(section)
+            detected, _ = _pitch(session, _resample(tracking, sample_rate, PITCH_RATE))
+            count = min(end - first, window, len(detected))
+            track[first:first + count] = detected[:count]
+            sampled[first:first + count] = True
+    voiced = sampled & (source_track > 0)
+    paired = voiced & (track > 0)
+    if not np.any(paired):
+        return track, {"status": "inconclusive"}
+    semitones = 12 * np.log2(track[paired] / source_track[paired])
+    return track, {"status": "measured" if np.count_nonzero(paired) >= 15 else "inconclusive",
+                   "median_hz": round(float(np.median(track[paired])), 1),
+                   "semitones": round(float(np.median(semitones)), 2),
+                   "voiced_retention": round(float(np.count_nonzero(paired) / np.count_nonzero(voiced)), 3)}
+
+
+def _channel_layout(data):
+    import numpy as np
+
+    mono = data.mean(axis=1)
+    if data.shape[1] == 1:
+        return mono, True
+    channel_rms = np.sqrt(np.mean(data ** 2, axis=0, dtype=np.float64))
+    mono_rms = np.sqrt(np.mean(mono ** 2, dtype=np.float64))
+    dominant = int(channel_rms.argmax())
+    # The mid signal can cancel during a true stereo or phase-inverted take.
+    tracking = mono if mono_rms >= .35 * channel_rms[dominant] else data[:, dominant]
+    difference_rms = np.sqrt(np.mean((data - mono[:, None]) ** 2, dtype=np.float64))
+    return tracking, difference_rms < .025 * max(mono_rms, 1e-8)
+
+
+def _render(session, audio, contour, progress):
     import librosa
     import numpy as np
 
@@ -205,7 +290,7 @@ def _render(session, audio, contour):
             weight = np.linspace(0, 1, length, dtype=np.float32)
             block[:length] = output[start:start + length] * (1 - weight) + block[:length] * weight
         output[start:end] = block
-        print(f"PITCH_PROGRESS {40 + round(54 * last / frames)}", flush=True)
+        progress(last / frames)
         if last == frames:
             break
     return output[:len(audio)]
@@ -227,48 +312,86 @@ def _worker(models, source, reference, destination, settings):
         print(reason, flush=True)
         raise SystemExit(1)
 
-    data, rate = sf.read(source, dtype="float32", always_2d=True)
-    mono = data.mean(axis=1)
+    with sf.SoundFile(source) as recording:
+        data = recording.read(dtype="float32", always_2d=True)
+        rate = recording.samplerate
+        subtype = "PCM_24" if recording.subtype == "PCM_24" else "PCM_16"
+    if not len(data) or not np.isfinite(data).all():
+        fail("SOURCE_UNVOICED")
+    tracking, centered = _channel_layout(data)
     tracker = session("rmvpe.onnx")
-    pitch = _pitch(tracker, _resample(mono, rate, PITCH_RATE))
+    pitch, source_confidence = _pitch(tracker, _resample(tracking, rate, PITCH_RATE))
     voiced = pitch[pitch > 0]
     if len(voiced) < 15:
         fail("SOURCE_UNVOICED")
     measured = float(np.median(voiced))
     matched = None
+    reference_voicing = None
     shift = settings["semitones"]
     if reference:
         ref, ref_rate = sf.read(reference, dtype="float32", always_2d=True)
-        target_pitch = _pitch(tracker, _resample(ref.mean(axis=1), ref_rate, PITCH_RATE))
+        if not len(ref) or not np.isfinite(ref).all():
+            fail("REFERENCE_UNVOICED")
+        ref_tracking, _ = _channel_layout(ref)
+        target_pitch, target_confidence = _pitch(tracker, _resample(ref_tracking, ref_rate, PITCH_RATE))
+        reference_voicing = _report_voicing(target_pitch, target_confidence)
         target_pitch = target_pitch[target_pitch > 0]
         if len(target_pitch) < 15:
             fail("REFERENCE_UNVOICED")
         matched = float(np.median(target_pitch))
         shift = _shift_between(measured, matched, settings["mode"])
     del tracker
+    stereo_strategy = "original"
     if abs(shift) < 0.05:
         shutil.copyfile(source, destination)
     else:
-        source_44k = _resample(mono, rate, VOCODER_RATE)
         times = np.arange(len(pitch)) * (PITCH_HOP / PITCH_RATE)
-        frames = math.ceil(len(source_44k) / VOCODER_HOP)
+        resampled = _resample(tracking[:, None] if centered else data, rate, VOCODER_RATE)
+        frames = math.ceil(len(resampled) / VOCODER_HOP)
         mel_times = np.arange(frames) * (VOCODER_HOP / VOCODER_RATE)
         ids = np.minimum(np.rint(mel_times * PITCH_RATE / PITCH_HOP).astype(int), len(pitch) - 1)
         interp = np.interp(mel_times, times[pitch > 0], pitch[pitch > 0])
         shifted = np.where(pitch[ids] > 0, interp * 2 ** (shift / 12), 0)
-        synthesized = _render(session("vocoder.onnx"), source_44k, shifted)
-        synth = _resample(synthesized, VOCODER_RATE, rate)[:len(mono)]
-        synth = np.pad(synth, (0, len(mono) - len(synth)))
-        # Keep the original unvoiced consonants and any stereo side signal there.
+        vocoder = session("vocoder.onnx")
+        synthesized = np.zeros_like(resampled)
+        channels = resampled.shape[1]
+        for channel in range(channels):
+            samples = resampled[:, channel]
+            if np.max(np.abs(samples), initial=0) < .00001:
+                continue
+
+            def progress(fraction):
+                print(f"PITCH_PROGRESS {40 + round(54 * (channel + fraction) / channels)}", flush=True)
+
+            synthesized[:, channel] = _render(vocoder, samples, shifted, progress)
+        synth = _resample(synthesized, VOCODER_RATE, rate)[:len(data)]
+        synth = np.pad(synth, ((0, len(data) - len(synth)), (0, 0)))
+        if centered:
+            # One vocoder pass preserves any small difference between centered channels.
+            synth = synth + (data - tracking[:, None])
+        stereo_strategy = "centered_source" if centered else "independent_channels"
+        # Keep the original unvoiced consonants and stereo while shifting voiced audio.
         weight = gaussian_filter1d((pitch > 0).astype(np.float32), 1.0, mode="nearest")
         blend = np.interp(np.arange(len(data)) / rate, times, weight).astype(np.float32)[:, None]
-        mixed = data * (1 - blend) + synth[:, None] * blend
+        mixed = data * (1 - blend) + synth * blend
         if not np.isfinite(mixed).all():
             raise RuntimeError("Pitch adjustment returned invalid audio.")
         peak = float(np.max(np.abs(mixed), initial=0))
-        sf.write(destination, mixed * min(1.0, .99 / max(peak, 1e-8)), rate, subtype="PCM_16")
+        sf.write(destination, mixed * min(1.0, .99 / max(peak, 1e-8)), rate, format="WAV", subtype=subtype)
+    observed, pitch_check = None, None
+    if settings.get("measure_output"):
+        print("PITCH_PROGRESS 96", flush=True)
+        observed, pitch_check = _measure_rendered_pitch(session("rmvpe.onnx"), destination, pitch)
+        if pitch_check["status"] == "measured" and (abs(pitch_check["semitones"] - shift) > 1
+                                                    or pitch_check["voiced_retention"] < .65):
+            pitch_check["status"] = "review"
     Path(destination).with_suffix(".json").write_text(json.dumps({
         "semitones": shift, "source_hz": measured, "reference_hz": matched,
+        "source_voicing": _report_voicing(pitch, source_confidence),
+        "reference_voicing": reference_voicing,
+        "contour": _report_contour(pitch, source_confidence, shift, observed),
+        "pitch_check": pitch_check,
+        "stereo_strategy": stereo_strategy,
     }), encoding="utf8")
 
 

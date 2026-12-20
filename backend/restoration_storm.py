@@ -15,7 +15,6 @@ import sys
 from tempfile import TemporaryDirectory
 from urllib.request import Request, urlopen
 from uuid import uuid4
-import wave
 
 
 ENGINE = "storm"
@@ -32,6 +31,7 @@ PACKAGE_VERSION = 1
 TORCH_VERSION = "2.8.0"
 NATIVE_RATE = 16_000
 DELIVERY_RATE = 48_000
+RESTORATION_CROSSOVER = 6000
 STEPS = 12
 SNR = 0.5
 SEED = 2524
@@ -143,7 +143,7 @@ def _download_source(source: Path, staging: Path, report, stop) -> None:
 
 def install(runtime: Path, models: Path, python: Path, run, env: dict[str, str], report, stop) -> None:
     if not supported():
-        raise RuntimeError("StoRM needs Python 3.11 and a supported CPU runtime. Choose FRCRN cleanup on this device.")
+        raise RuntimeError("Speech de-reverb needs Python 3.11 and a supported CPU runtime. Skip restoration or choose another available tool.")
     _cancel(stop)
     if ready(runtime, models):
         report("setup", 100, "Vocal restoration is installed")
@@ -221,16 +221,17 @@ def install(runtime: Path, models: Path, python: Path, run, env: dict[str, str],
     report("setup", 100, "Vocal restoration is installed")
 
 
-def _frames(path: Path) -> int:
+def _vocal_info(path: Path):
+    import soundfile as sf
+
     try:
-        with wave.open(str(path), "rb") as audio:
-            if (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) == (2, 2, DELIVERY_RATE):
-                frames = audio.getnframes()
-                if frames > 0:
-                    return frames
-    except (OSError, EOFError, wave.Error):
+        info = sf.info(path)
+        if ((info.samplerate, info.channels) == (DELIVERY_RATE, 2) and info.frames > 0
+                and info.format in ("WAV", "WAVEX", "RF64") and info.subtype in ("PCM_16", "PCM_24")):
+            return info
+    except (OSError, RuntimeError):
         pass
-    raise RuntimeError("StoRM needs a nonempty stereo 48 kHz PCM16 WAV.")
+    raise RuntimeError("StoRM needs a nonempty stereo 48 kHz, 16- or 24-bit PCM WAV.")
 
 
 def restore(source: Path, target: Path, *, runtime: Path, models: Path, python: Path,
@@ -240,7 +241,7 @@ def restore(source: Path, target: Path, *, runtime: Path, models: Path, python: 
     if not ready(runtime, models) or (environment := _environment(runtime)) is None:
         raise RuntimeError("Install StoRM in Akustia setup before restoring vocals.")
     interpreter, dependencies = environment
-    original_frames = _frames(source)
+    original = _vocal_info(source)
 
     def progress(line: str) -> None:
         output = line.strip()
@@ -259,13 +260,14 @@ def restore(source: Path, target: Path, *, runtime: Path, models: Path, python: 
     with TemporaryDirectory(prefix="restoration-", dir=target.parent) as scratch:
         staged = Path(scratch) / "restored.wav"
         # The local audition needed around 77 seconds of CPU time per second of audio.
-        timeout = max(3600, 300 * ((original_frames + DELIVERY_RATE - 1) // DELIVERY_RATE))
+        timeout = max(3600, 300 * ((original.frames + DELIVERY_RATE - 1) // DELIVERY_RATE))
         run([str(interpreter), "-I", "-B", str(Path(__file__).resolve()), "--worker", str(dependencies),
              str(directory / SOURCE_NAME), str(models / ENGINE / CHECKPOINT_NAME), str(source.resolve()), str(staged)],
             cwd=directory, env=_cpu_environment(env), stop=stop, label="StoRM vocal restoration",
             timeout=timeout, observe=progress)
-        if _frames(staged) != original_frames:
-            raise RuntimeError("StoRM did not preserve the original vocal timing.")
+        restored = _vocal_info(staged)
+        if (restored.frames, restored.subtype) != (original.frames, original.subtype):
+            raise RuntimeError("StoRM did not preserve the original vocal timing or precision.")
         _cancel(stop)
         staged.replace(target)
     report("restoration", 100, "Vocal restoration is ready")
@@ -378,6 +380,19 @@ def _windows(audio, predict, progress):
     return output[content] / gains[content, None]
 
 
+def preserve_high_band(original, restored):
+    """Apply the speech model's correction below its usable band."""
+    import numpy as np
+    from scipy.signal import butter, sosfiltfilt
+
+    if original.shape != restored.shape or not np.isfinite(original).all() or not np.isfinite(restored).all():
+        raise RuntimeError("AKUSTIA_NONFINITE_WAVE: StoRM returned incompatible stereo audio.")
+    crossover = butter(8, RESTORATION_CROSSOVER, fs=DELIVERY_RATE, output="sos")
+    delta = restored - original
+    correction = sosfiltfilt(crossover, delta, axis=0, padlen=min(27, len(delta) - 1))
+    return original + correction.astype(np.float32)
+
+
 def _worker(dependencies: Path, source_zip: Path, checkpoint: Path, source: Path, output: Path) -> None:
     if not _verified(checkpoint, CHECKPOINT_SIZE, CHECKPOINT_SHA):
         raise RuntimeError("The StoRM checkpoint failed verification. Repair it in Akustia setup.")
@@ -386,7 +401,8 @@ def _worker(dependencies: Path, source_zip: Path, checkpoint: Path, source: Path
     from scipy.signal import resample_poly
     import soundfile as sf
 
-    frames = _frames(source)
+    original = _vocal_info(source)
+    frames = original.frames
     audio, _ = sf.read(source, dtype="float32", always_2d=True)
     if len(audio) != frames:
         raise RuntimeError("The StoRM input WAV ended early.")
@@ -395,7 +411,6 @@ def _worker(dependencies: Path, source_zip: Path, checkpoint: Path, source: Path
         print("STORM_SILENCE", flush=True)
         return
     samples = resample_poly(audio, 1, 3, axis=0).astype(np.float32, copy=False)
-    del audio
     torch.set_num_threads(min(6, max(1, int(os.environ.get("OMP_NUM_THREADS", "6")))))
     torch.set_num_interop_threads(1)
     model = _open_model(checkpoint, torch, data_module, architecture)
@@ -410,14 +425,15 @@ def _worker(dependencies: Path, source_zip: Path, checkpoint: Path, source: Path
     upsampled = resample_poly(restored, 3, 1, axis=0)[:frames]
     if len(upsampled) != frames or not np.isfinite(upsampled).all():
         raise RuntimeError("AKUSTIA_NONFINITE_WAVE: StoRM did not return a complete finite stem.")
-    peak = float(np.abs(upsampled).max())
-    if peak == 0:
+    if not np.abs(upsampled).max():
         raise RuntimeError("AKUSTIA_UNUSABLE_VOICE_WAVE: StoRM returned a silent stem from a non-silent vocal.")
+    upsampled = preserve_high_band(audio, upsampled)
+    peak = float(np.abs(upsampled).max())
     ceiling = 32767 / 32768
     if peak > ceiling:
         upsampled *= ceiling / peak
         print("STORM_HEADROOM", flush=True)
-    sf.write(output, upsampled, DELIVERY_RATE, subtype="PCM_16")
+    sf.write(output, upsampled, DELIVERY_RATE, subtype=original.subtype)
 
 
 if __name__ == "__main__":

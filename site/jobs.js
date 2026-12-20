@@ -1,18 +1,26 @@
 import { bindSplitRerun } from './split-rerun.js';
-import { bindResults, latestVersion, safeFileName, versionTime } from './results.js';
+import { bindResults, preferredResult, videoDownloadName, versionTime, videoBranchRoot } from './results.js';
 import { bindRemix } from './mix-controls.js';
 import { bindPreSwapRetake } from './pre-swap-pitch.js';
+import { bindFinishedVideoCrop, bindFinishedVideoEdit } from './video-crop.js';
+import { bindFinishedVideoTrim } from './video-trim.js';
+import { bindVocalMasks } from './vocal-masks.js';
 import { getLanguage, t } from './locale.js';
-import { canRecover, queueRecovery, recoveryModes, recoveryPending } from './recovery.js';
+import { canRecover, queueRecovery, recoveryHelp, recoveryModes, recoveryPending } from './recovery.js';
+import { transformTools } from './music-transform.js';
 import {
-  ACCENT_ENGINE, DEREVERB_ENGINE, ENHANCEMENT_ENGINE, SEPARATION_ENGINE, SINGER_ENGINE, restorationAvailable, restorationOptions,
-  supportsPolishAccent, tasks, workflowModels,
+  ACCENT_ENGINE, DEREVERB_ENGINE, ENHANCEMENT_ENGINE, MASTERING_ENGINE, SEPARATION_ENGINE, SINGER_ENGINE,
+  masteringPresets, musicTask, preferredMusicProfile, restorationAvailable, restorationOptions, supportsPolishAccent, tasks, workflowModels,
 } from './workflows.js';
 
 const api = '/api/akustia';
 const byId = id => document.getElementById(id);
 const descriptions = [
   ['ace-step', 'queue.tool.music', 'queue.engine.ace'],
+  ['ace-step-base', 'conditioning.base', 'conditioning.baseHelp'],
+  ['ace-step-xl-base', 'conditioning.xlBase', 'conditioning.xlBaseHelp'],
+  ['ace-step-xl-sft', 'conditioning.xlSft', 'conditioning.xlSftHelp'],
+  [MASTERING_ENGINE, 'mix.mastering', 'mix.masteringSetupHelp'],
   [SEPARATION_ENGINE, 'queue.tool.separation', 'queue.engine.bsRoformer'],
   ['vocal-pitch', 'pitch.engine', 'pitch.license'],
   [SINGER_ENGINE, 'split.engine', 'split.engineHelp'],
@@ -29,10 +37,18 @@ const statuses = new Set(['queued', 'running', 'cancelling', 'completed', 'faile
 const active = new Set(['queued', 'running', 'cancelling']);
 const singerArtifact = /^singer-(0[1-9]|1[0-2])\.wav$/;
 
-export function renderGroupId(job, loadedIds) {
-  return job.kind !== 'video' && loadedIds.has(job.song_job_id) ? job.song_job_id : job.id;
+export function renderGroupId(job, loadedIds, byId = new Map()) {
+  if (job.kind === 'video') {
+    const root = videoBranchRoot(job, byId);
+    return loadedIds.has(root) ? root : job.id;
+  }
+  return loadedIds.has(job.song_job_id) ? job.song_job_id : job.id;
 }
 
+export function renderOrderTime(job, order) {
+  const time = order.startsWith('finished') && job.finished_at && versionTime({ created_at: job.finished_at });
+  return (time || versionTime(job))?.getTime() || 0;
+}
 const artifactKeys = {
   'dry-vocals.wav': 'mix.dryVocals',
   'mix-pitched-vocals.wav': 'pitch.output',
@@ -42,6 +58,7 @@ const artifactKeys = {
   'vocal-stage-pre-swap-pitch.flac': 'mix.preSwapAudio',
   'vocal-stage-converted.flac': 'results.converted',
   'vocal-stage-input.wav': 'vocalStages.input',
+  'vocal-stage-echo.wav': 'vocalStages.afterEcho',
   'vocal-stage-high-pass.wav': 'vocalStages.highPass',
   'vocal-stage-dereverb.wav': 'vocalStages.dereverb',
   'vocal-stage-denoise.wav': 'vocalStages.denoise',
@@ -49,6 +66,7 @@ const artifactKeys = {
   'vocal-stage-restoration.wav': 'vocalStages.restored',
   'pitch-adjusted.wav': 'pitch.output',
   'singers-shared.wav': 'split.shared',
+  'singers-original.wav': 'split.maskOriginal',
   'replacement-singers-shared.wav': 'split.sharedReplacement',
   'prepared-singers-shared.flac': 'split.sharedPrepared',
   'pitched-singers-shared.flac': 'split.sharedPitched',
@@ -56,10 +74,14 @@ const artifactKeys = {
   'quick-video.mp4': 'video.title',
   'lyrics-timing.json': 'video.timingDraft',
   'mix.wav': 'queue.artifact.mix',
+  'unmastered-mix.wav': 'mix.beforeMasteringMix',
+  'unmastered-backing.wav': 'mix.beforeMasteringBacking',
   'vocals.wav': 'queue.artifact.vocals',
   'backing.wav': 'queue.artifact.backing',
   'guide.wav': 'queue.artifact.guide',
   'original-vocals.wav': 'queue.artifact.original',
+  'mashup-guide.wav': 'transform.mashupGuide',
+  'repaint-original.wav': 'transform.original',
 };
 const phaseKeys = {
   queued: 'queue.phase.waiting',
@@ -77,6 +99,8 @@ const phaseKeys = {
   'finding singing': 'queue.phase.finding',
   'cleaning guide vocal': 'queue.phase.cleaningVocal',
   'low-pass filter': 'vocalStages.lowPass',
+  'checking repeat echo': 'vocalStages.echo',
+  'checking accent conversion': 'vocalStages.wordsCheck',
   'high-pass filter': 'vocalStages.highPass',
   'removing stereo reverb': 'vocalStages.dereverb',
   'reducing vocal noise': 'vocalStages.denoise',
@@ -96,16 +120,32 @@ const phaseKeys = {
   exporting: 'queue.phase.export',
   'exporting stems': 'queue.phase.export',
   mixing: 'queue.phase.mix',
+  'polishing the mix': 'mix.mastering',
   'downloading youtube audio': 'split.downloading',
   'matching pitch': 'pitch.progress',
   'shifting mix pitch': 'mix.pitch',
   'shifting guide pitch': 'mix.preSwapPitch',
   'finding singers': 'split.finding',
+  'preparing vocal track': 'split.prepareOne',
+  'applying vocal masks': 'mask.apply',
+  'preparing vocal preview': 'split.maskPreview',
   'exporting singer tracks': 'split.exporting',
   'preparing video': 'video.preparing',
   'rendering video': 'video.rendering',
+  'preparing audio': 'transform.phase.prepare',
+  'aligning references': 'transform.phase.align',
+  'stitching the edit': 'transform.phase.stitch',
+  'isolating the input vocal': 'transform.phase.isolate',
+  'extracting accompaniment': 'transform.phase.extract',
+  'mixing the soundtrack': 'transform.phase.mix',
+  'checking output levels': 'resultsWorkspace.soundStats',
 };
 const detailKeys = new Map([
+  ['Encoding the trimmed video and soundtrack.', 'video.trimEncoding'],
+  ['Open Audio setup and prepare AI mix polish before starting this render.', 'mix.masteringNeedsSetup'],
+  ['Choose a full mix or backing track for AI mix polish.', 'mix.masteringRequiresMix'],
+  ['Finishing the complete mix locally. Long tracks take more time.', 'mix.masteringHelp'],
+  ['AI mix polish changed the song length.', 'logs.audioTiming'],
   ['Retrying the YouTube connection.', 'queue.youtubeRetry'],
   ['Restart Mymio to use the installed Akustia update before starting a job.', 'queue.restartRequired'],
   ['A clear pitch could not be measured in the source vocal.', 'pitch.unvoiced'],
@@ -123,10 +163,15 @@ const detailKeys = new Map([
   ['Preparing the audio workspace.', 'queue.phase.starting'],
   ['The model is ready.', 'queue.phase.modelReady'],
   ['Your audio is ready.', 'queue.phase.audioReady'],
+  ['Measuring loudness, true peak and stereo balance.', 'resultsWorkspace.soundStats'],
   ['Your lyric timing draft is ready.', 'video.timingReady'],
   ['The job was cancelled.', 'queue.phase.cancelled'],
   ['Mymio closed before this job finished. Submit the job again.', 'queue.phase.interrupted'],
   ['Writing lyrics and planning the song', 'queue.phase.lyrics'],
+  ['Writing lyrics', 'queue.phase.lyrics'],
+  ['Finishing the lyrics', 'queue.phase.lyrics'],
+  ['Automatic lyrics saved.', 'results.checkpoint.lyrics'],
+  ['Reusing saved lyrics.', 'queue.phase.lyricsReused'],
   ['Decoding the generated music into audio', 'queue.phase.decode'],
   ['Preparing the mix for BS-RoFormer.', 'queue.phase.separation'],
   ['Preparing the mix for vocal separation.', 'queue.phase.separation'],
@@ -180,6 +225,13 @@ const detailKeys = new Map([
   ['Choose an audio file smaller than 200 MB.', 'queue.error.uploadLimit'],
   ['Choose an audio file to upload.', 'queue.error.uploadMissing'],
   ['Choose Auto or a supported singing language.', 'queue.error.singingLanguage'],
+  ['Add words to sing, or leave lyrics empty to write them from the prompt.', 'music.noLyrics'],
+  ['Add lyrics, choose instrumental, or install prompt improvement in music setup.', 'music.lyricsRequired'],
+  ['Add lyrics or install the optional lyrics writer in music setup.', 'music.lyricsRequired'],
+  ['The lyrics writer could not start. Repair music setup or add your own lyrics.', 'music.lyricsRequired'],
+  ['Could not write lyrics. Add your own lyrics or choose instrumental and retry.', 'music.manualLyrics'],
+  ['Could not plan the song. Add lyrics or choose instrumental and retry.', 'music.manualLyrics'],
+  ['The music engine stopped before the requested length. Try a shorter length or a different seed.', 'music.incompleteAudio'],
   ['Choose a My Voices recording with Polish set as its language to use accent conversion.', 'accentReference'],
   ['This model already has a setup job.', 'queue.error.setupInProgress'],
   ['Audio processing took too long. Try a shorter clip.', 'queue.error.audioTimeout'],
@@ -193,13 +245,31 @@ const detailKeys = new Map([
   ['The voice model returned silent or severely distorted audio. Try a different clean recording and render again.', 'queue.error.invalidAudio'],
   ["The accent model changed the clip's length too much. Try a shorter spoken phrase with less silence and a clear Polish recording.", 'queue.error.accentTiming'],
   ['Akustia could not finish this job.', 'queue.error.render'],
+  ['Choose a musical key such as C major, F# minor or B♭ major.', 'transform.invalidKey'],
+  ['Choose a different audio file for each reference.', 'transform.duplicateReference'],
+  ['Use source recordings between 0.25 seconds and 10 minutes long.', 'transform.inputLength'],
+  ['The source audio is empty.', 'transform.vocalNotReadable'],
+  ['No usable audio was found. Choose a clear recording or adjust the reference levels.', 'transform.vocalNotReadable'],
+  ['The edit end is past the end of the source recording.', 'transform.rangeOutside'],
+  ['Choose an edit between 0.25 and 180 seconds long.', 'transform.rangeLength'],
+  ['Choose a vocal clip no longer than 3 minutes.', 'transform.vocalTooLong'],
+  ['Choose a cover length of 3 minutes or less, or use a shorter source.', 'transform.coverTooLong'],
+  ['Choose a faster tempo or a cover no longer than 3 minutes.', 'transform.coverTooLong'],
+  ['Keep the cover between half and twice the original length, or use a shorter source.', 'transform.coverRatio'],
+  ['Choose a cover tempo between half and twice the source tempo.', 'transform.tempoTooFar'],
+  ['A reference would need to move more than twice as fast or slow. Choose closer tempos.', 'transform.tempoTooFar'],
+  ['Adjust the offsets so at least two references are audible in the mashup.', 'transform.offsetsHideReferences'],
+  ['Adjust the offsets so at least two references are audible before the render ends.', 'transform.offsetsHideReferences'],
+  ['The rendered audio did not match the source timeline. Retry this render.', 'transform.stageAudioTiming'],
+  ['The repaired section did not cover the requested range.', 'transform.stageAudioTiming'],
+  ['The source duration changed while preparing the audio.', 'transform.stageAudioTiming'],
 ]);
 
 function localizedNumber(value) {
   return new Intl.NumberFormat(getLanguage(), { maximumFractionDigits: 1 }).format(value);
 }
 
-function deviceLabel(value) {
+export function deviceLabel(value) {
   const id = String(value).toLowerCase();
   if (id === 'metal' || id === 'mps') return t('queue.device.apple');
   return ['auto', 'cpu', 'cuda', 'vulkan'].includes(id) ? t('queue.device.' + id) : value;
@@ -207,6 +277,8 @@ function deviceLabel(value) {
 
 function backendText(value) {
   if (typeof value !== 'string' || !value) return null;
+  const stepLimit = /^Choose 1 to (\d+) generation steps for this music profile\.$/.exec(value);
+  if (stepLimit) return t('music.stepsRange', { max: stepLimit[1] });
   const checkpoint = /^(?:(Saved) vocal section|Vocal section) (\d+)\/(\d+)(?:\.\s*$|: (.*)$)/i.exec(value);
   if (checkpoint) {
     const detail = checkpoint[4] ? backendText(checkpoint[4]) : null;
@@ -328,14 +400,14 @@ const assignmentLabels = {
   vocal_restoration: 'restoration.label', vocal_stages: 'vocalStages.compare', singer_split: 'split.advanced',
   singers: 'split.count', isolated: 'split.isolated', clustering: 'split.grouping',
   step: 'split.scan', smooth: 'split.smooth', min_turn: 'split.minTurn',
-  high_pass: 'vocalStages.highPass', low_pass: 'vocalStages.lowPass', dereverb: 'vocalStages.dereverb',
+  echo: 'vocalStages.echo', high_pass: 'vocalStages.highPass', low_pass: 'vocalStages.lowPass', dereverb: 'vocalStages.dereverb',
   denoise: 'vocalStages.denoise', restore: 'vocalStages.restore', auto_gain: 'results.autoGain',
   gain_rider: 'results.gainRider', dynamics: 'results.dynamics', pitch: 'pitch.title',
   pitch_job_id: 'pitch.output', semitones: 'pitch.semitones', youtube: 'split.youtube',
   start: 'split.start', end: 'split.end', rights_confirmed: 'split.rights',
   profile_name: 'voiceProfile', recording_label: 'referenceTake', device: 'queue.device',
   mix_settings: 'mix.title', vocal_gain_db: 'vocalLevel', backing_gain_db: 'backingLevel',
-  vocal_eq_compression: 'mix.dynamics', vocal_reverb: 'mix.reverb', mix_pitch: 'mix.pitch',
+  vocal_eq_compression: 'mix.dynamics', vocal_reverb: 'mix.reverb', mix_pitch: 'mix.pitch', mastering: 'mix.mastering',
   pre_swap_pitch: 'mix.preSwapPitch',
 };
 
@@ -348,7 +420,17 @@ function assignmentLabel(key) {
 
 function assignmentRows(settings, prefix = []) {
   return Object.entries(settings || {}).flatMap(([key, value]) => {
+    if (key === 'vocal_mask_requests') return [];
     if (value == null || value === '') return [];
+    if (key === 'mask_tracks' || key === 'pitch_only' && !value) return [];
+    if (key === 'vocal_masks' && Array.isArray(value)) {
+      const stem = name => settings.mask_tracks?.[name] || artifactLabel(name);
+      const seconds = new Intl.NumberFormat(getLanguage(), { maximumFractionDigits: 3 });
+      return value.map(mask => [
+        [t('mask.title'), stem(mask.source), seconds.format(mask.start) + '–' + seconds.format(mask.end) + ' s'].join(' / '),
+        mask.action === 'move' ? t('mask.movingTo', { target: stem(mask.target) }) : t('mask.' + mask.action),
+      ]);
+    }
     if (key === 'assignments') return value.flatMap(item =>
       assignmentRows(Object.fromEntries(Object.entries(item).filter(([name]) => name !== 'stem')),
         [...prefix, artifactLabel(item.stem)]));
@@ -365,6 +447,7 @@ function assignmentRows(settings, prefix = []) {
     else if (key === 'stage') value = t(value === 'restoration' ? 'split.restoreAndAnalyze' : 'split.analysisOnly');
     else if (key === 'device') value = deviceLabel(value);
     else if (key === 'vocal_eq_compression' || key === 'vocal_reverb') value = t('mix.' + value);
+    else if (key === 'mastering' && Object.hasOwn(masteringPresets, value)) value = t(masteringPresets[value]);
     else if (key === 'mode' && ['manual', 'match', 'octave'].includes(value)) value = t('pitch.' + value);
     else if (key === 'singers' && value === 0) value = t('split.auto');
     else if (typeof value === 'number') value = localizedNumber(value);
@@ -541,7 +624,9 @@ function appendVocalLevels(parent, levels, open) {
 export async function request(path, { method = 'GET', body, signal } = {}) {
   const headers = {};
   if (method !== 'GET') headers['X-Mymio-Launchpad'] = '1';
-  if (body !== undefined && !(body instanceof FormData)) {
+  if (body instanceof Blob) {
+    headers['Content-Type'] = 'application/octet-stream';
+  } else if (body !== undefined && !(body instanceof FormData)) {
     headers['Content-Type'] = 'application/json';
     body = JSON.stringify(body);
   }
@@ -559,7 +644,9 @@ export async function request(path, { method = 'GET', body, signal } = {}) {
   if (!response.ok) {
     const detail = typeof data?.detail === 'string' ? data.detail :
       Array.isArray(data?.detail) ? data.detail.map(issue => issue.msg).filter(Boolean).join(' ') : data?.message;
-    throw new RequestError(response.status === 404 ? 'queue.error.unavailable' : 'queue.error.request',
+    const stale = response.headers?.get?.('X-Akustia-Error') === 'conditioning_preview_changed';
+    throw new RequestError(stale ? 'conditioning.previewChanged' :
+      response.status === 404 ? 'queue.error.unavailable' : 'queue.error.request',
       response.status, typeof detail === 'string' && detail ? detail : null);
   }
   if (!data || typeof data !== 'object') throw new RequestError('queue.error.unreadable');
@@ -569,7 +656,7 @@ export async function request(path, { method = 'GET', body, signal } = {}) {
   return data;
 }
 
-function artifactLabel(name) {
+export function artifactLabel(name) {
   const replacement = name.startsWith('replacement-');
   const singer = singerArtifact.exec(replacement ? name.slice(12) : name);
   if (singer) return t(replacement ? 'split.replacedSinger' : 'split.singer', { number: localizedNumber(Number(singer[1])) });
@@ -579,15 +666,24 @@ function artifactLabel(name) {
 }
 
 function jobTitle(job) {
+  if (job.kind === 'mastering') return t('mix.mastering');
   if (job.recovery_action) return t('results.recovery.' + job.recovery_action,
     { action: jobTitle({ ...job, recovery_action: undefined }) });
   if (job.rerun_from === 'pre_swap_pitch') return t('mix.pitchRetake');
   if (job.rerun_from) return t(job.rerun_from === 'restoration' ? 'split.restoreAndAnalyze' : 'split.analysisRerun');
   if (job.kind === 'remix') return t('mix.remix');
+  if (job.kind === 'split' && job.assignment?.vocal_masks?.length) return t('split.maskVersion');
+  if (job.kind === 'split' && job.assignment?.prepare_only) return t('split.prepareOne');
   if (job.kind === 'split-replace' && job.assignment?.base_version_id) return t('split.changeSelected');
   if (job.kind === 'pitch' && job.pitch_origin) return t('split.pitchJob', { track: artifactLabel(job.pitch_origin.stem) });
-  if (job.kind === 'video') return t('video.title');
+  if (job.kind === 'video') {
+    const options = job.assignment?.video_options;
+    return t(options?.edit_only ? 'video.editedVersion' : options?.trim_only ? 'video.trimmedVersion' :
+      options?.crop_only ? 'video.croppedVersion' : 'video.title');
+  }
   if (job.kind === 'lyric-timing') return t('video.timingJob');
+  if (job.kind === 'audio-import') return t('resultsWorkspace.youtubeImport');
+  if (transformTools.includes(job.kind)) return t('transform.' + job.kind);
   if (job.kind === 'setup') return t('queue.job.setup', { model: engineLabel(job.engine) });
   return t(jobKinds.has(job.kind) ? 'queue.job.' + job.kind : 'queue.job.generic');
 }
@@ -597,6 +693,13 @@ function sourceLabel(job) {
   const source = job.render_details?.source;
   const file = source?.file_name || assignment?.source?.file_name;
   if (typeof file === 'string' && file.trim()) return file.trim();
+  if (source?.tracks?.length || assignment?.sources?.length) {
+    const names = (source?.tracks || assignment.sources).map(track => track.file_name || track.name)
+      .filter(name => typeof name === 'string' && name.trim());
+    if (names.length) return names.length === 1 ? names[0] : t('transform.sourceSummary', {
+      file: names[0], count: localizedNumber(names.length - 1),
+    });
+  }
   const youtube = source?.youtube || assignment?.source?.youtube;
   if (typeof youtube?.title === 'string' && youtube.title.trim()) return youtube.title.trim();
   const youtubeUrl = typeof youtube === 'string' ? youtube : youtube?.url;
@@ -610,7 +713,9 @@ function sourceLabel(job) {
   const text = [source?.prompt, source?.lyrics, assignment?.prompt, assignment?.lyrics]
     .find(value => typeof value === 'string' && value.trim());
   if (!text) return '';
-  const line = text.trim().split(/\r?\n/, 1)[0].trim();
+  const theme = job.kind === 'music' ? text.match(/(?:^|,\s*)lyrical theme:\s*([^\r\n]+)/i)?.[1] : undefined;
+  const line = theme?.trim() || text.split(/\r?\n/).map(part => part.trim())
+    .find(part => part && !/^\[[^\]]+\]$/.test(part)) || '';
   return line.length > 95 ? line.slice(0, 94).trimEnd() + '…' : line;
 }
 
@@ -646,6 +751,12 @@ function versionChange(job, parent) {
       semitones: new Intl.NumberFormat(getLanguage(), { maximumFractionDigits: 2, signDisplay: 'exceptZero' })
         .format(job.pre_swap_pitch),
     }) }));
+  }
+  const trim = job.assignment?.video_options?.trim;
+  if (job.kind === 'video' && trim) {
+    const seconds = new Intl.NumberFormat(getLanguage(), { maximumFractionDigits: 3 });
+    parts.push(t('results.changeValue', { setting: t('video.trimTime'),
+      value: seconds.format(trim.start) + '–' + seconds.format(trim.end) + ' ' + t('secondsShort') }));
   }
   return parts.length ? parts.join(' · ') : jobTitle(job);
 }
@@ -700,7 +811,8 @@ export function renderRestorationChoice(select, hint, catalog, selected) {
   if (hint.textContent !== text) hint.textContent = text;
 }
 
-export function attachQueue(updateCatalog, getCurrentTask, getRestoration, selectRestoration, openQuickVideo, getVocalStages, assignSingers, openPitch, showQueue) {
+export function attachQueue(updateCatalog, getCurrentTask, getRestoration, selectRestoration, openQuickVideo, getVocalStages,
+  assignSingers, openPitch, showQueue, reuseMusicSettings, openMusicTransform, openAudioWorkflow, reuseVocalSettings) {
   const cards = new Map();
   const families = new Map();
   const setupRequests = new Set();
@@ -708,6 +820,7 @@ export function attachQueue(updateCatalog, getCurrentTask, getRestoration, selec
   const recoveryRequests = new Set();
   const recoveryErrors = new Map();
   const renderNotices = new Map();
+  let renderNoticeSignature;
   const notices = new Map();
   const noticeSignatures = new Map();
   const deviceSelections = new Map();
@@ -720,9 +833,18 @@ export function attachQueue(updateCatalog, getCurrentTask, getRestoration, selec
   let queuePageLoaded = false;
   let queuePagePending = false;
   let queueSearch = '';
+  const searchedJobs = new Map();
+  const searchMatches = new Set();
+  let searchCursor = null;
+  let searchTimer;
+  let searchRequest;
+  let searchPending = false;
+  let searchLoaded = false;
+  const fullHistorySearch = () => Boolean(queueSearch.trim() && catalog?.render_history_search);
   let queueOrder = 'newest';
   let pinnedJob;
   let catalog;
+  let nextCatalogCheck = 0;
   let timer;
   let refreshRequest;
   let setupSignature;
@@ -735,15 +857,155 @@ export function attachQueue(updateCatalog, getCurrentTask, getRestoration, selec
   let linkedJobOpened = false;
   let linkedJobRequested = false;
   const setupDialog = byId('setup');
+  const storageDialog = byId('storage-dialog');
+  const storageImports = byId('storage-clean-imports');
+  const storageRender = byId('storage-render');
+  const storageInputs = byId('storage-forget-inputs');
+  const storageCheckpoints = byId('storage-clear-checkpoints');
+  const storageSummary = byId('storage-retry-summary');
+  const storageConfirm = byId('storage-confirm');
+  const storageConfirmMessage = byId('storage-confirm-message');
+  const storageConfirmButton = byId('storage-confirm-submit');
+  let storageBusy = false;
+  let storageSelection;
+  let unusedImports = 0;
+  let unusedBytes = 0;
+  let savedStorage;
+  let storageRequest = 0;
+
+  function storageSize(bytes) {
+    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+    const power = Math.min(units.length - 1, bytes > 0 ? Math.floor(Math.log(bytes) / Math.log(1024)) : 0);
+    return new Intl.NumberFormat(getLanguage(), { maximumFractionDigits: 1 }).format(bytes / 1024 ** power) +
+      ' ' + units[power];
+  }
+
+  function renderStorageChoices() {
+    const selected = storageRender.value;
+    const known = new Map(jobs.map(job => [job.id, job]));
+    const finished = jobs.filter(job => job.status === 'completed' && (job.retry_available || job.retry_inputs_removed) &&
+      !['setup', 'audio-import', 'lyric-timing'].includes(job.kind));
+    storageRender.replaceChildren(new Option(t(finished.length ? 'queueReview.chooseRender' :
+      'resultsWorkspace.storageNoRenders'), ''), ...finished.map(job => {
+      const parent = known.get(job.parent_job_id);
+      return new Option([sourceLabel(job), versionName(job, parent)].filter(Boolean).join(' · '), job.id);
+    }));
+    if (finished.some(job => job.id === selected)) storageRender.value = selected;
+    storageRender.disabled = storageBusy || finished.length === 0 || !catalog?.retry_storage_breakdown;
+    updateStorageButtons();
+  }
+
+  function updateStorageButtons() {
+    const disabled = storageRender.disabled || !storageRender.value || savedStorage?.busy;
+    storageInputs.disabled = disabled || !savedStorage?.sources?.count;
+    storageCheckpoints.disabled = disabled || !savedStorage?.checkpoints?.count;
+  }
+
+  function categorySummary(category) {
+    const saved = savedStorage?.[category];
+    return { count: localizedNumber(saved?.count || 0), size: storageSize(saved?.bytes || 0),
+      free: storageSize(saved?.reclaimable_bytes || 0) };
+  }
+
+  async function loadRetryStorage() {
+    const generation = ++storageRequest;
+    const id = storageRender.value;
+    savedStorage = undefined;
+    updateStorageButtons();
+    storageSummary.textContent = catalog?.retry_storage_breakdown ? '' : t('queueUx.storageUpgrade');
+    if (!id || !catalog?.retry_storage_breakdown) return;
+    storageSummary.textContent = t('queueUx.storageChecking');
+    try {
+      const response = await request(`/jobs/${encodeURIComponent(id)}/retry-storage`);
+      if (generation !== storageRequest) return;
+      savedStorage = response;
+      storageSummary.textContent = [
+        t('queueUx.sourceCopiesSize', categorySummary('sources')),
+        t('queueUx.checkpointsSize', categorySummary('checkpoints')),
+        savedStorage.busy ? t('queueUx.storageBusy') : '',
+      ].filter(Boolean).join(' ');
+      updateStorageButtons();
+    } catch (error) {
+      if (generation === storageRequest) storageSummary.textContent = localizeRequestError(error);
+    }
+  }
+
+  async function updateStorage(selection) {
+    if (storageBusy) return;
+    storageBusy = true;
+    storageImports.disabled = true;
+    renderStorageChoices();
+    showNotice('storage-status', null);
+    try {
+      if (selection) {
+        const body = { confirm: true };
+        if (selection.category) body.category = selection.category;
+        const removed = await request(selection.path, { method: 'POST', body });
+        await refreshAfterChange();
+        showNotice('storage-status', (removed.removed ?? removed.removed_imports) > 0 ?
+          'resultsWorkspace.storageSaved' : 'queueUx.storageNothingRemoved');
+      }
+      const result = await request('/storage');
+      unusedImports = result.unused_imports || 0;
+      unusedBytes = result.unused_bytes || 0;
+      storageImports.textContent = t('resultsWorkspace.storageRemove', { count: localizedNumber(unusedImports) });
+      byId('storage-unused-summary').textContent = t('queueUx.unusedImportSize', { size: storageSize(unusedBytes) });
+    } catch (error) {
+      showNotice('storage-status', error);
+    } finally {
+      storageBusy = false;
+      storageImports.disabled = unusedImports === 0;
+      renderStorageChoices();
+      void loadRetryStorage();
+    }
+  }
+
+  byId('open-storage').addEventListener('click', () => {
+    storageDialog.showModal();
+    void updateStorage();
+  });
+  function confirmStorageChange(path, key, replacements, returnFocus, category) {
+    storageSelection = { path, returnFocus, category };
+    storageConfirmMessage.textContent = t(key, replacements);
+    storageConfirm.showModal();
+    byId('storage-confirm-cancel').focus();
+  }
+  storageRender.addEventListener('change', loadRetryStorage);
+  storageImports.addEventListener('click', () => confirmStorageChange('/storage/cleanup', 'queueUx.confirmImports',
+    { count: localizedNumber(unusedImports), size: storageSize(unusedBytes) }, storageImports));
+  for (const [button, category, key] of [[storageInputs, 'sources', 'queueUx.confirmSources'],
+    [storageCheckpoints, 'checkpoints', 'queueUx.confirmCheckpoints']]) {
+    button.addEventListener('click', () => {
+      if (storageRender.value && savedStorage?.[category]?.count) {
+        confirmStorageChange(`/jobs/${encodeURIComponent(storageRender.value)}/forget-inputs`, key,
+          { ...categorySummary(category), name: storageRender.selectedOptions[0].textContent }, button, category);
+      }
+    });
+  }
+  byId('storage-confirm-cancel').addEventListener('click', () => storageConfirm.close());
+  storageConfirmButton.addEventListener('click', () => {
+    const selection = storageSelection;
+    if (!selection || storageBusy) return;
+    storageConfirm.close();
+    void updateStorage(selection);
+  });
+  storageConfirm.addEventListener('close', () => {
+    const target = storageSelection?.returnFocus;
+    storageSelection = undefined;
+    (target && !target.disabled ? target : byId('storage-dialog').querySelector('button'))?.focus();
+  });
   const setupTask = byId('setup-task');
   const setupRestoration = byId('setup-restoration');
   let setupView = 'choose';
+  let setupRequiredEngines;
+  let setupFromEditor = false;
   const rerun = bindSplitRerun({
     getCatalog: () => catalog, renderRestorationChoice, request, localizeRequestError,
-    openSetup: () => openSetup(false), refresh: () => refreshAfterChange(),
+    openSetup: engines => openSetup(true, 'split-isolated', engines), refresh: () => refreshAfterChange(),
   });
   const remix = bindRemix({ request, localizeRequestError, artifactLabel,
-    getCatalog: () => catalog, setupPitch: () => openSetup(true, 'pitch'),
+    getCatalog: () => catalog, getJobs: () => jobs, setupPitch: () => openSetup(true, 'pitch'),
+    setupMastering: () => openSetup(true, 'mastering'),
     async refresh(queued) {
       await refreshAfterChange();
       if (queued?.id) results.selectQueued(queued.id);
@@ -751,7 +1013,36 @@ export function attachQueue(updateCatalog, getCurrentTask, getRestoration, selec
   });
   const retake = bindPreSwapRetake({
     request, localizeRequestError, getCatalog: () => catalog, setupPitch: () => openSetup(true, 'pitch'),
+    setupMastering: () => openSetup(true, 'mastering'),
     async refresh(queued) {
+      await refreshAfterChange();
+      results.selectQueued(queued.id);
+    },
+  });
+  const openFinishedVideoCrop = bindFinishedVideoCrop({
+    available: () => Boolean(catalog?.quick_video_crop), request, localizeRequestError,
+    async onQueued(queued) {
+      await refreshAfterChange();
+      results.selectQueued(queued.id);
+    },
+  });
+  const openFinishedVideoTrim = bindFinishedVideoTrim({
+    available: () => Boolean(catalog?.quick_video_trim), request, localizeRequestError,
+    async onQueued(queued) {
+      await refreshAfterChange();
+      results.selectQueued(queued.id);
+    },
+  });
+  const openFinishedVideoEdit = bindFinishedVideoEdit({
+    available: () => Boolean(catalog?.quick_video_edit), request, localizeRequestError,
+    async onQueued(queued) {
+      await refreshAfterChange();
+      results.selectQueued(queued.id);
+    },
+  });
+  const openVocalMasks = bindVocalMasks({
+    available: () => catalog?.vocal_masks === true, request, localizeRequestError, artifactLabel,
+    async onQueued(queued) {
       await refreshAfterChange();
       results.selectQueued(queued.id);
     },
@@ -760,7 +1051,11 @@ export function attachQueue(updateCatalog, getCurrentTask, getRestoration, selec
     getJobs: () => jobs, getCatalog: () => catalog, jobTitle, versionName, versionChange, sourceLabel, artifactLabel,
     phaseLabel, failureInfo,
     request, refreshJobs: () => refreshAfterChange(), localizeRequestError,
-    openQuickVideo, openPitch, assignSingers, openRemix: remix.open, openPreSwapRetake: retake.open, openRerun: rerun.open,
+    openQuickVideo, openFinishedVideoCrop, openFinishedVideoTrim, openFinishedVideoEdit, openVocalMasks, openPitch,
+    assignSingers, openRemix: remix.open,
+    openPreSwapRetake: retake.open, openRerun: rerun.open,
+    reuseMusicSettings, openMusicTransform, openAudioWorkflow, reuseVocalSettings,
+    openMasteringSetup: () => openSetup(true, 'mastering'),
     renderLog(parent, job) {
       appendJobLog(parent, job, job.status === 'failed', job.status === 'failed' ? failureInfo(job) : null, 0);
       appendVocalLevels(parent, job.vocal_levels, false);
@@ -768,21 +1063,38 @@ export function attachQueue(updateCatalog, getCurrentTask, getRestoration, selec
   });
 
   function renderTaskChoice(preferred = setupTask.value) {
-    const choices = Object.entries(tasks).filter(([id]) => id !== 'replace-accent' || supportsPolishAccent(catalog));
-    const values = new Set(choices.map(([id]) => id));
-    setupTask.replaceChildren(...choices.map(([id, task]) => new Option(t(task.label), id)));
     const current = getCurrentTask();
+    const backing = musicTask('transform-backing', preferredMusicProfile(catalog, true));
+    const choices = Object.entries(tasks).filter(([id, task]) =>
+      (!task.selectionOnly || id === preferred || id === current || id === backing) &&
+      (id !== 'transform-backing' || backing === id || id === preferred || id === current) &&
+      (id !== 'replace-accent' || supportsPolishAccent(catalog)) &&
+      (!task.requiresRemix || catalog?.remix_available !== false) &&
+      (id !== 'quick-video' || catalog?.quick_video) &&
+      (id !== 'mastering' || catalog?.engines?.[MASTERING_ENGINE]));
+    const values = new Set(choices.map(([id]) => id));
+    setupTask.replaceChildren(...choices.map(([id, task]) => {
+      const duplicate = choices.some(([otherId, other]) => otherId !== id && other.label === task.label);
+      const label = duplicate && task.models[0]?.startsWith('ace-step')
+        ? t(task.label) + ' · ' + engineLabel(task.models[0]) : t(task.label);
+      return new Option(label, id);
+    }));
     setupTask.value = values.has(preferred) ? preferred : values.has(current) ? current : choices[0][0];
     showTaskNote();
   }
 
   function showTaskNote() {
     const task = tasks[setupTask.value];
-    byId('setup-task-note').textContent = t('guide.input.' + task.input);
+    byId('setup-task-note').textContent = t(task.note || 'guide.input.' + task.input);
   }
 
   function showSetupStep(view) {
     setupView = view;
+    if (view === 'choose') {
+      setupRequiredEngines = undefined;
+      setupFromEditor = false;
+      byId('setup-optional').open = false;
+    }
     byId('setup-choose').hidden = view !== 'choose';
     byId('setup-models').hidden = view === 'choose';
     if (view === 'choose') {
@@ -793,8 +1105,10 @@ export function attachQueue(updateCatalog, getCurrentTask, getRestoration, selec
     }
   }
 
-  function openSetup(forCurrentTask = false, task = getCurrentTask()) {
+  function openSetup(forCurrentTask = false, task = getCurrentTask(), requiredEngines) {
     if (setupDialog.open) return;
+    setupRequiredEngines = requiredEngines;
+    setupFromEditor = forCurrentTask;
     renderTaskChoice(task);
     // Set the initial panel before entering the native dialog tab sequence.
     byId('setup-choose').hidden = forCurrentTask;
@@ -854,6 +1168,7 @@ export function attachQueue(updateCatalog, getCurrentTask, getRestoration, selec
     const parent = versions.find(item => item.id === job.parent_job_id);
     const title = versionName(job, parent);
     const when = versionTime(job);
+    const finished = job.finished_at && versionTime({ created_at: job.finished_at });
     const heading = element('div', 'job-heading');
     const identity = element('div');
     const jobHeading = element('h5', '', title);
@@ -861,12 +1176,20 @@ export function attachQueue(updateCatalog, getCurrentTask, getRestoration, selec
     row.setAttribute('aria-labelledby', jobHeading.id);
     jobHeading.classList.toggle('visually-hidden', !compact && title === familyTitle);
     identity.append(jobHeading);
+    const timestamps = element('p', 'job-time job-timestamps');
     if (when) {
       const label = when.toLocaleString(getLanguage(), { dateStyle: 'medium', timeStyle: 'short' });
-      const time = element('time', 'job-time', label);
+      const time = element('time', 'job-time', t('queueReview.addedAt', { time: label }));
       time.dateTime = when.toISOString();
-      identity.append(time);
+      timestamps.append(time);
     }
+    if (finished) {
+      const label = finished.toLocaleString(getLanguage(), { dateStyle: 'medium', timeStyle: 'short' });
+      const time = element('time', 'job-time', t('queueReview.finishedAt', { time: label }));
+      time.dateTime = finished.toISOString();
+      timestamps.append(time);
+    }
+    if (timestamps.childElementCount) identity.append(timestamps);
     if (videoSource) identity.append(element('p', 'job-time', t('renderQueue.videoFrom', { source: videoSource })));
     const focusedAction = row.contains(document.activeElement) ? document.activeElement.dataset.queueAction : '';
     const jobStatus = cancelRequests.has(job.id) ? 'cancelling' : statuses.has(job.status) ? job.status : 'pending';
@@ -923,6 +1246,7 @@ export function attachQueue(updateCatalog, getCurrentTask, getRestoration, selec
         const control = element('button', !actions.childElementCount && !compact ? 'button primary' : 'button secondary', t('results.' + mode));
         control.type = 'button';
         control.dataset.queueAction = mode;
+        control.title = t(recoveryHelp(mode));
         control.disabled = recoveryRequests.has(job.id) || recoveryPending(job, job.kind === 'video' ? jobs : versions);
         control.addEventListener('click', async () => {
           if (recoveryRequests.has(job.id)) return;
@@ -954,7 +1278,7 @@ export function attachQueue(updateCatalog, getCurrentTask, getRestoration, selec
       actions.append(review);
     }
     const video = job.kind === 'video' && job.status === 'completed' && job.artifacts?.some(track => track.name === 'quick-video.mp4');
-    const hasResults = job.status === 'completed' && job.kind !== 'lyric-timing' && job.artifacts?.length;
+    const hasResults = job.dry_artifact || job.status === 'completed' && job.kind !== 'lyric-timing' && job.artifacts?.length;
     const label = video ? 'renderQueue.watchVideo' : hasResults ? 'results.open' : 'renderQueue.inspect';
     const review = element('button', hasResults && !compact ? 'button primary' : 'button secondary', t(label));
     review.type = 'button';
@@ -964,7 +1288,7 @@ export function attachQueue(updateCatalog, getCurrentTask, getRestoration, selec
     if (video) {
       const download = element('a', 'button secondary', t('renderQueue.downloadVideo'));
       download.href = api + '/jobs/' + encodeURIComponent(job.id) + '/assets/quick-video.mp4';
-      download.download = (safeFileName(job.version_name || videoSource || jobTitle(job)).slice(0, 110) || 'Akustia') + '.mp4';
+      download.download = videoDownloadName(job, sourceLabel(job), title);
       download.dataset.queueAction = 'download';
       actions.append(download);
     }
@@ -983,7 +1307,7 @@ export function attachQueue(updateCatalog, getCurrentTask, getRestoration, selec
       const control = row.querySelector('[data-queue-action="' + focusedAction + '"]');
       (control && !control.disabled ? control : row).focus({ preventScroll: true });
     }
-    if (job.kind === 'split' && job.status === 'completed') {
+    if (job.kind === 'split' && job.status === 'completed' && !job.assignment?.prepare_only && !job.assignment?.vocal_masks) {
       const count = (job.artifacts || []).filter(artifact => singerArtifact.test(artifact.name)).length;
       const expected = job.singer_split?.singers;
       if (!count) state.append(element('p', 'input-note', t('split.noSolo')));
@@ -1002,7 +1326,7 @@ export function attachQueue(updateCatalog, getCurrentTask, getRestoration, selec
     for (const id of recoveryErrors.keys()) if (!ids.has(id)) recoveryErrors.delete(id);
     for (const job of jobs) {
       if (job.kind === 'setup') continue;
-      const root = renderGroupId(job, ids);
+      const root = renderGroupId(job, ids, byJobId);
       if (!groups.has(root)) groups.set(root, []);
       groups.get(root).push(job);
     }
@@ -1043,9 +1367,10 @@ export function attachQueue(updateCatalog, getCurrentTask, getRestoration, selec
           version.assignment?.voice_reference, ...(version.assignment?.assignments ?? []).map(track => track.voice_reference),
         ];
         const voices = references.flatMap(voice => [voice?.profile_name, voice?.recording_label]);
-        const search = normalizedSearch([title, sourceLabel(root), sourceLabel(version), version.version_name || '',
+        const prompt = version.kind === 'music' ? plan?.source?.prompt ?? version.assignment?.prompt : '';
+        const search = normalizedSearch([title, sourceLabel(root), sourceLabel(version), prompt, version.version_name || '',
           jobTitle(version), videoSource || '', plan?.replacement?.file_name ?? version.assignment?.replacement?.file_name, ...voices].join(' '));
-        return query.every(term => search.includes(term));
+        return searchMatches.has(version.id) || query.every(term => search.includes(term));
       }) : versions;
       if (!matches.length) continue;
       const inProgress = versions.filter(item => active.has(item.status));
@@ -1054,7 +1379,7 @@ export function attachQueue(updateCatalog, getCurrentTask, getRestoration, selec
       const superseded = new Set(versions.filter(item => item.recovery_action && item.status !== 'cancelled')
         .map(item => item.parent_job_id));
       const stopped = versions.find(item => ['failed', 'cancelled'].includes(item.status) && !superseded.has(item.id));
-      const complete = latestVersion(versions);
+      const complete = preferredResult(versions, root);
       const normal = rendering || next || (stopped && (!complete || timeOf(stopped) >= timeOf(complete))
         ? stopped : complete) || versions[0];
       counts.all++;
@@ -1075,7 +1400,8 @@ export function attachQueue(updateCatalog, getCurrentTask, getRestoration, selec
       if (!visible?.length) continue;
       if (category === 'queued') visible.sort((first, second) => firstQueued(first.primary, second.primary));
       else if (category !== 'running') {
-        visible.sort((first, second) => (timeOf(second.primary) - timeOf(first.primary)) * (queueOrder === 'oldest' ? -1 : 1));
+        visible.sort((first, second) => (renderOrderTime(second.primary, queueOrder) - renderOrderTime(first.primary, queueOrder))
+          * (queueOrder.endsWith('oldest') ? -1 : 1));
       }
       let section = groupsByStatus.get(category);
       if (!section) {
@@ -1185,18 +1511,20 @@ export function attachQueue(updateCatalog, getCurrentTask, getRestoration, selec
     const shown = [...visibleGroups.values()].reduce((count, entries) => count + entries.length, 0);
     const number = query.length ? t('renderQueue.searchCount', { count: localizedNumber(shown) }) : '';
     if (byId('render-search-status').textContent !== number) byId('render-search-status').textContent = number;
-    const emptyMessage = !queueLoaded ? 'queue.loadingRenders' : query.length ? 'renderQueue.noMatch'
+    const emptyMessage = !queueLoaded ? 'queue.loadingRenders' : query.length ?
+      searchPending ? 'queueReview.searching' : searchLoaded && !searchCursor ? 'queueReview.noMatches' : 'renderQueue.noMatch'
       : groups.size ? 'queue.emptyFilter' : 'queue.emptyRenders';
     byId('empty-jobs-message').textContent = t(emptyMessage);
     byId('empty-jobs-create').hidden = !queueLoaded || !!groups.size;
-    byId('queue-new-render').hidden = queueLoaded && !groups.size;
     byId('render-clear-view').hidden = !queueLoaded || (queueFilter === 'all' && !query.length);
     byId('empty-jobs').hidden = !!shown || !queueLoaded && queueUnavailable;
-    byId('queue-page-actions').hidden = !nextQueueCursor || queueFilter === 'active';
+    const searching = fullHistorySearch();
+    byId('queue-page-actions').hidden = !(searching ? searchCursor : nextQueueCursor) || queueFilter === 'active';
     const older = byId('queue-load-older');
-    const olderLabel = t(queuePagePending ? 'renderQueue.loadingOlder' : 'renderQueue.loadOlder');
+    const olderLabel = t(queuePagePending || searchPending ? 'renderQueue.loadingOlder' :
+      query.length ? 'queueReview.searchOlder' : 'renderQueue.loadOlder');
     if (older.textContent !== olderLabel) older.textContent = olderLabel;
-    older.disabled = queuePagePending;
+    older.disabled = queuePagePending || searchPending;
     if (!linkedJobOpened && linkedJob && ids.has(linkedJob)) {
       linkedJobOpened = true;
       showQueue();
@@ -1208,21 +1536,65 @@ export function attachQueue(updateCatalog, getCurrentTask, getRestoration, selec
 
   async function focusRender(job) {
     queueFilter = job.kind === 'video' ? 'videos' : 'all';
-    queueSearch = '';
     byId('render-search').value = '';
+    setQueueSearch('');
     pinnedJob = job.id;
     showQueue();
     renderJobs();
     if (!jobs.some(item => item.id === job.id)) await refreshAfterChange();
-    const family = families.get(renderGroupId(job, new Set(jobs.map(item => item.id))));
+    const byId = new Map(jobs.map(item => [item.id, item]));
+    const family = families.get(renderGroupId(job, new Set(byId.keys()), byId));
     (cards.get(job.id)?.node || family?.node.querySelector('.job') || byId('tab-renders')).focus();
     pinnedJob = undefined;
   }
 
   function combineQueuePages() {
-    const combined = new Map(olderJobs);
+    const combined = new Map([...olderJobs, ...searchedJobs]);
     for (const job of recentJobs) combined.set(job.id, job);
     jobs = [...combined.values()];
+  }
+
+  function setQueueSearch(value) {
+    clearTimeout(searchTimer);
+    searchRequest?.abort();
+    searchRequest = undefined;
+    searchLoaded = false;
+    searchCursor = null;
+    searchedJobs.clear();
+    searchMatches.clear();
+    queueSearch = value;
+    searchPending = fullHistorySearch();
+    combineQueuePages();
+    renderJobs();
+    if (searchPending) searchTimer = setTimeout(() => void searchRenders(), 240);
+  }
+
+  async function searchRenders(before = null) {
+    if (!fullHistorySearch() || searchRequest) return;
+    const controller = new AbortController();
+    searchRequest = controller;
+    searchPending = true;
+    renderJobs();
+    showNotice('queue-action-status', null);
+    const params = new URLSearchParams({ q: queueSearch.trim() });
+    if (before) params.set('before', before);
+    try {
+      const page = await request('/jobs?' + params, { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      for (const job of page.jobs || []) searchedJobs.set(job.id, job);
+      for (const id of page.match_ids || []) searchMatches.add(id);
+      searchCursor = page.next_cursor || null;
+      searchLoaded = true;
+      combineQueuePages();
+    } catch (error) {
+      if (!controller.signal.aborted) showNotice('queue-action-status', error);
+    } finally {
+      if (searchRequest === controller) {
+        searchRequest = undefined;
+        searchPending = false;
+        renderJobs();
+      }
+    }
   }
 
   async function loadOlderRenders() {
@@ -1264,39 +1636,85 @@ export function attachQueue(updateCatalog, getCurrentTask, getRestoration, selec
 
   function paintRenderNotices() {
     const region = byId('render-notices');
+    const signature = JSON.stringify([getLanguage(), ...[...renderNotices.values()].map(job => [
+      job.id, job.status, job.phase, job.progress == null ? null : Math.round(job.progress),
+      job.version_name, sourceLabel(job),
+    ])]);
+    if (signature === renderNoticeSignature) return;
+    renderNoticeSignature = signature;
+    const focused = region.contains(document.activeElement) && document.activeElement.dataset.renderNotice;
     region.hidden = !renderNotices.size;
     region.replaceChildren(...[...renderNotices].reverse().map(([id, job]) => {
       const label = sourceLabel(job) || sourceLabel(jobs.find(item => item.id === job.song_job_id) || {});
+      const completed = job.status === 'completed';
+      const stopped = ['failed', 'cancelled'].includes(job.status);
+      const headline = completed ? t('queueUx.renderReady') : stopped ? t('queueUx.renderStopped') :
+        job.status === 'running' || job.status === 'cancelling' ? t('queue.status.' + job.status) : t('queuedRender');
       const card = element('div', 'render-notice');
       const dismiss = element('button', 'text-button notice-close', '×');
       dismiss.type = 'button';
+      dismiss.dataset.renderNotice = id + '-dismiss';
       dismiss.setAttribute('aria-label', t('close'));
       dismiss.addEventListener('click', () => {
         renderNotices.delete(id);
         paintRenderNotices();
         document.querySelector('.tabs [aria-selected="true"]').focus({ preventScroll: true });
       });
-      const open = element('button', 'text-button', t('queue.viewInQueue'));
+      const open = element('button', 'text-button', t(completed ? 'results.open' :
+        stopped ? 'queueUx.reviewRender' : 'queue.viewInQueue'));
       open.type = 'button';
+      open.dataset.renderNotice = id + '-open';
       open.addEventListener('click', () => {
         renderNotices.delete(id);
         paintRenderNotices();
-        void focusRender(job);
+        if (completed || stopped) results.open(id, { exact: true });
+        else void focusRender(job);
       });
-      card.append(element('strong', '', t('queuedRender')), dismiss,
-        element('p', '', label ? t('queue.noticeBody', { action: jobTitle(job), source: label }) : jobTitle(job)), open);
+      card.append(element('strong', '', headline), dismiss,
+        element('p', '', label ? t('queue.noticeBody', { action: jobTitle(job), source: label }) : jobTitle(job)));
+      if (job.status === 'running') {
+        const progress = Number.isFinite(job.progress) ? localizedNumber(Math.round(job.progress)) + '%' : '';
+        card.append(element('p', '', [phaseLabel(job.phase), progress].filter(Boolean).join(' · ')));
+      }
+      card.append(open);
       return card;
     }));
+    if (focused) [...region.querySelectorAll('[data-render-notice]')]
+      .find(control => control.dataset.renderNotice === focused)?.focus({ preventScroll: true });
+  }
+
+  function updateRenderNotices() {
+    if (!renderNotices.size) return;
+    const loaded = new Map(jobs.map(job => [job.id, job]));
+    const announcements = [];
+    for (const [id, before] of renderNotices) {
+      const job = loaded.get(id);
+      if (!job) continue;
+      renderNotices.set(id, job);
+      if (job.status !== before.status && ['completed', 'failed', 'cancelled'].includes(job.status)) {
+        announcements.push(jobTitle(job) + ' · ' + t(job.status === 'completed' ? 'queueUx.renderReady' : 'queueUx.renderStopped'));
+      }
+    }
+    paintRenderNotices();
+    if (announcements.length) byId('render-notice-announcement').textContent = announcements.join('. ');
   }
 
   function renderSetup() {
     if (setupView === 'choose') return;
     const target = byId('setup-engines');
-    const task = tasks[setupTask.value];
+    const optional = byId('setup-optional-engines');
+    const optionalPanel = byId('setup-optional');
+    const taskId = setupTask.value;
+    const task = tasks[taskId];
     const selected = getRestoration();
-    const stages = setupTask.value === getCurrentTask() ? getVocalStages?.() : undefined;
-    const selectedModels = setupView === 'task' ? workflowModels(setupTask.value, selected, stages) : null;
-    const hasRestoration = selectedModels && task.restoresVocal && stages?.restore !== false;
+    const stages = setupFromEditor && taskId === getCurrentTask() ? getVocalStages?.() : undefined;
+    const models = workflowModels(taskId, selected, stages);
+    const selectedModels = setupView === 'task' ?
+      setupRequiredEngines ?? (setupFromEditor ? models : task.models) : null;
+    const optionalModels = selectedModels && !setupFromEditor ? models.filter(id => !selectedModels.includes(id)) : [];
+    const hasRestoration = optionalModels.length && task.restoresVocal;
+    optionalPanel.hidden = !optionalModels.length;
+    byId('setup-required-heading').hidden = !selectedModels;
     byId('setup-restoration-field').hidden = !hasRestoration;
     if (hasRestoration) {
       renderRestorationChoice(setupRestoration, byId('setup-restoration-help'), catalog, selected);
@@ -1304,7 +1722,7 @@ export function attachQueue(updateCatalog, getCurrentTask, getRestoration, selec
     const heading = byId('setup-model-title');
     const title = t(selectedModels ? task.label : 'setup.all');
     if (heading.textContent !== title) heading.textContent = title;
-    byId('setup-ready').hidden = !connected || catalog?.ffmpeg_available === false ||
+    byId('setup-ready').hidden = taskId === 'quick-video' || !connected || catalog?.ffmpeg_available === false ||
       !selectedModels?.every(id => catalog?.engines?.[id]?.ready);
     if (!catalog) {
       const message = t(connected === false ? 'queue.error.offline' : 'queue.waitingCatalog');
@@ -1315,24 +1733,31 @@ export function attachQueue(updateCatalog, getCurrentTask, getRestoration, selec
     for (const job of jobs) {
       if (job.kind === 'setup' && !latestSetup.has(job.engine)) latestSetup.set(job.engine, job);
     }
-    const signature = JSON.stringify([getLanguage(), selectedModels, connected, catalog.engines, catalog.ffmpeg_available,
+    const signature = JSON.stringify([getLanguage(), taskId, selectedModels, optionalModels, connected, catalog.engines, catalog.ffmpeg_available,
+      catalog.song_prompt_refinement?.ready,
       [...latestSetup], [...setupRequests], [...cancelRequests]]);
     if (signature === setupSignature) return;
     setupSignature = signature;
-    const focused = target.contains(document.activeElement) ? document.activeElement.dataset.setupControl : '';
+    const focused = (target.contains(document.activeElement) || optional.contains(document.activeElement)) ?
+      document.activeElement.dataset.setupControl : '';
     target.replaceChildren();
+    optional.replaceChildren();
     if (!connected) {
       target.append(element('p', 'queue-status error', t('queue.error.offline')));
     }
     if (catalog.ffmpeg_available === false) {
       target.append(element('p', 'queue-status error', t('queue.repairAudio')));
+    } else if (taskId === 'quick-video' && selectedModels) {
+      target.append(element('p', 'input-note', t('queueUx.quickVideoTools')));
     }
     for (const [id, label, description] of descriptions) {
       const name = t(label);
       if (id === ACCENT_ENGINE && !supportsPolishAccent(catalog)) continue;
-      if (selectedModels && !selectedModels.includes(id)) continue;
+      if (selectedModels && !selectedModels.includes(id) && !optionalModels.includes(id)) continue;
       const engine = catalog.engines?.[id];
-      const unavailable = Object.hasOwn(restorationOptions, id) && !restorationAvailable(catalog, id);
+      if ((id === MASTERING_ENGINE || id === 'ace-step-base') && !engine) continue;
+      const masteringUnavailable = id === MASTERING_ENGINE && !engine.ready && engine.can_setup === false;
+      const unavailable = masteringUnavailable || (Object.hasOwn(restorationOptions, id) && !restorationAvailable(catalog, id));
       const setupJob = latestSetup.get(id);
       const running = setupJob && active.has(setupJob.status);
       const cancelling = running && (cancelRequests.has(setupJob.id) || setupJob.status === 'cancelling');
@@ -1341,15 +1766,35 @@ export function attachQueue(updateCatalog, getCurrentTask, getRestoration, selec
       const heading = element('div', 'engine-head');
       const readiness = cancelling ? 'cancelling' : running ? setupJob.status :
         settingUp ? 'preparing' : engine?.ready ? 'completed' : unavailable ? 'unavailable' : 'setupNeeded';
-      heading.append(element('h3', '', name),
+      heading.append(element('h3', '', name + (engine?.ace_version ? ' · v' + engine.ace_version : '')),
         element('span', engine?.ready && !settingUp ? 'badge ready' : 'badge', t('queue.status.' + readiness)));
       section.append(heading);
       if (description) section.append(element('p', '', t(description)));
+      if (engine?.ready && engine.profile && !settingUp) {
+        const checked = Array.isArray(engine.workflow_checks) ? engine.workflow_checks : [];
+        const names = { music: 'createMusic', vocals: 'createVocals', cover: 'transform.cover', mashup: 'transform.mashup',
+          repaint: 'transform.repaint', vocal2bgm: 'transform.vocal2bgm', complete: 'transform.completeMode' };
+        const workflows = checked.filter(task => names[task]).map(task => t(names[task]));
+        section.append(element('p', 'input-note', t('transform.runtimeVerification', {
+          check: t(engine.validation === 'verified' ? 'transform.synthesisChecked' : 'transform.filesInstalled'),
+        })));
+        if (workflows.length) section.append(element('p', 'input-note', t('transform.workflowChecks', {
+          workflows: new Intl.ListFormat(getLanguage()).format(workflows),
+        })));
+      }
       const message = running ? setupJob.message : engine?.message;
       const phase = String(setupJob?.phase || '').toLowerCase();
       const setupStage = Object.hasOwn(phaseKeys, phase) ? phaseKeys[phase] : 'queue.phase.setup';
       if (message || running || unavailable) {
-        showBackend(section, message, t(running ? setupStage : unavailable ? 'restoration.unavailable' : 'queue.setup.install'));
+        showBackend(section, message, t(running ? setupStage : masteringUnavailable ? 'mix.masteringUnavailable' :
+          unavailable ? 'restoration.unavailable' : 'queue.setup.install'));
+      }
+      if (masteringUnavailable) {
+        const decoder = element('a', 'input-note', t('mix.masteringDecoderFiles'));
+        decoder.href = 'https://huggingface.co/stabilityai/stable-audio-open-1.0/tree/f21265c1e2710b3bd2386596943f0007f55f802e/vae';
+        decoder.target = '_blank';
+        decoder.rel = 'noopener noreferrer';
+        section.append(decoder);
       }
       if (!settingUp && (setupJob?.status === 'failed' || setupJob?.status === 'cancelled')) {
         const failed = setupJob.status === 'failed';
@@ -1378,7 +1823,10 @@ export function attachQueue(updateCatalog, getCurrentTask, getRestoration, selec
         }
       }
       const devices = deviceOptions(engine);
-      if (engine && engine.can_setup !== false && (!engine.ready || devices.length > 1)) {
+      const needsFormatter = engine?.ready && engine.profile && (catalog.song_prompt_refinement?.ready === false ||
+        (engine.capabilities?.auto_lyrics === false && engine.capabilities.auto_lyrics_setup));
+      if (needsFormatter && !settingUp) section.append(element('p', 'input-note', t('songPrompt.refineSetup')));
+      if (engine && engine.can_setup !== false && (!engine.ready || devices.length > 1 || needsFormatter)) {
         const controls = element('div', 'engine-controls');
         const label = element('label', '', t('queue.device'));
         const select = element('select');
@@ -1387,28 +1835,34 @@ export function attachQueue(updateCatalog, getCurrentTask, getRestoration, selec
         const preferred = deviceSelections.get(id);
         const selected = devices.some(([value]) => value === preferred) ? preferred : engine.device;
         if (devices.some(([value]) => value === selected)) select.value = selected;
-        const action = engine.ready ? 'queue.changeDeviceFor' : 'queue.job.setup';
         const install = element('button', 'button secondary',
           t(settingUp ? 'queue.preparingAction' : engine.ready ? 'queue.changeDevice' : 'queue.setUpModel'));
         install.type = 'button';
         install.dataset.setupControl = id + '-install';
         select.disabled = settingUp || !connected;
-        const updateButton = () => { install.disabled = !connected || settingUp || (engine.ready && select.value === engine.device); };
+        const updateButton = () => {
+          const sameDevice = engine.ready && select.value === engine.device;
+          const formatter = sameDevice && needsFormatter;
+          install.disabled = !connected || settingUp || (sameDevice && !formatter);
+          install.textContent = t(settingUp ? 'queue.preparingAction' : formatter ? 'songPrompt.installModel'
+            : engine.ready ? 'queue.changeDevice' : 'queue.setUpModel');
+          const action = engine.ready ? 'queue.changeDeviceFor' : 'queue.job.setup';
+          install.setAttribute('aria-label', formatter ? install.textContent + ' · ' + name : t(action, { model: name }));
+        };
         select.addEventListener('change', () => {
           deviceSelections.set(id, select.value);
           updateButton();
         });
         updateButton();
-        install.setAttribute('aria-label', t(action, { model: name }));
         install.addEventListener('click', () => void installEngine(id, select.value));
         label.append(select);
         controls.append(label, install);
         section.append(controls);
       }
-      target.append(section);
+      (optionalModels.includes(id) ? optional : target).append(section);
     }
     if (focused) {
-      const control = [...target.querySelectorAll('[data-setup-control]')]
+      const control = [...byId('setup-models').querySelectorAll('[data-setup-control]')]
         .find(item => item.dataset.setupControl === focused && !item.disabled);
       (control || byId('setup-model-title')).focus({ preventScroll: true });
     }
@@ -1431,27 +1885,35 @@ export function attachQueue(updateCatalog, getCurrentTask, getRestoration, selec
     }
   }
 
-  function refresh() {
+  function refresh(forceCatalog = false) {
     clearTimeout(timer);
     if (refreshRequest) return refreshRequest;
-    refreshRequest = Promise.allSettled([request('/catalog'), request('/jobs')]).then(([info, queue]) => {
-      connected = info.status === 'fulfilled';
-      if (connected) {
+    const checkCatalog = forceCatalog === true || !catalog || Date.now() >= nextCatalogCheck;
+    refreshRequest = Promise.allSettled([checkCatalog ? request('/catalog') : null, request('/jobs')]).then(([info, queue]) => {
+      if (checkCatalog) {
+        connected = info.status === 'fulfilled';
+        nextCatalogCheck = Date.now() + (connected ? 30000 : 6000);
+      }
+      if (info.status === 'fulfilled' && info.value) {
         const data = info.value;
         const engines = Array.isArray(data.engines)
           ? Object.fromEntries(data.engines.filter(engine => engine?.id).map(engine => [engine.id, engine]))
           : data.engines;
         const accentSupported = supportsPolishAccent(catalog);
+        const masteringSupported = Boolean(catalog?.engines?.[MASTERING_ENGINE]);
         catalog = { ...data, engines };
         remix.update();
         retake.update();
-        if (setupDialog.open && accentSupported !== supportsPolishAccent(catalog)) renderTaskChoice();
+        if (setupDialog.open && (accentSupported !== supportsPolishAccent(catalog) ||
+          masteringSupported !== Boolean(engines?.[MASTERING_ENGINE]))) renderTaskChoice();
       }
       renderConnection();
       if (queue.status === 'fulfilled') {
         queueLoaded = true;
         queueUnavailable = false;
         const incoming = Array.isArray(queue.value.jobs) ? queue.value.jobs : [];
+        if (recentJobs.some(job => job.kind === 'setup' && active.has(job.status)) &&
+            !incoming.some(job => job.kind === 'setup' && active.has(job.status))) nextCatalogCheck = 0;
         const incomingIds = new Set(incoming.map(job => job.id));
         if (queuePageLoaded || queuePagePending) {
           for (const job of recentJobs) {
@@ -1466,6 +1928,7 @@ export function attachQueue(updateCatalog, getCurrentTask, getRestoration, selec
         recentJobs = incoming;
         queuePositionsAvailable = queue.value.queue_positions_available === true;
         combineQueuePages();
+        updateRenderNotices();
         for (const id of cancelRequests) {
           if (!jobs.some(job => job.id === id && active.has(job.status))) cancelRequests.delete(id);
         }
@@ -1477,7 +1940,10 @@ export function attachQueue(updateCatalog, getCurrentTask, getRestoration, selec
       const error = !connected ? info.reason : queue.status === 'rejected' ? queue.reason : null;
       showNotice('queue-status', error);
       renderSetup();
-      updateCatalog(catalog, connected);
+      if (checkCatalog) {
+        byId('open-storage').hidden = !catalog?.storage_maintenance || !connected;
+        updateCatalog(catalog, connected);
+      }
     }).finally(() => {
       refreshRequest = undefined;
       if (activePage) timer = setTimeout(refresh, recentJobs.some(job => active.has(job.status)) ? 1400 : 6000);
@@ -1487,15 +1953,16 @@ export function attachQueue(updateCatalog, getCurrentTask, getRestoration, selec
 
   async function refreshAfterChange() {
     if (refreshRequest) await refreshRequest;
-    return refresh();
+    return refresh(true);
   }
 
-  byId('refresh').addEventListener('click', () => void refresh());
-  byId('queue-new-render').addEventListener('click', () => byId('empty-jobs-create').click());
-  byId('queue-load-older').addEventListener('click', () => void loadOlderRenders());
+  byId('refresh').addEventListener('click', () => void refresh(true));
+  byId('queue-load-older').addEventListener('click', () => {
+    if (fullHistorySearch()) void searchRenders(searchCursor);
+    else void loadOlderRenders();
+  });
   byId('render-search').addEventListener('input', event => {
-    queueSearch = event.target.value;
-    renderJobs();
+    setQueueSearch(event.target.value);
   });
   byId('render-sort').addEventListener('change', event => {
     queueOrder = event.target.value;
@@ -1503,9 +1970,8 @@ export function attachQueue(updateCatalog, getCurrentTask, getRestoration, selec
   });
   byId('render-clear-view').addEventListener('click', () => {
     queueFilter = 'all';
-    queueSearch = '';
     byId('render-search').value = '';
-    renderJobs();
+    setQueueSearch('');
     byId('render-filters').querySelector('[data-render-filter="all"]').focus();
   });
   byId('render-filters').addEventListener('click', event => {
@@ -1541,7 +2007,7 @@ export function attachQueue(updateCatalog, getCurrentTask, getRestoration, selec
     activePage = true;
     void refresh();
   });
-  return { refresh: refreshAfterChange, openSetup, async followVideo(job) {
+  return { refresh: refreshAfterChange, openSetup, async followRender(job) {
     if (!job?.id) return;
     const dialog = byId('results-dialog');
     if (dialog.open) dialog.close();
@@ -1549,6 +2015,8 @@ export function attachQueue(updateCatalog, getCurrentTask, getRestoration, selec
   }, localize() {
     renderConnection();
     renderJobs();
+    remix.update();
+    retake.update();
     paintRenderNotices();
     renderTaskChoice();
     renderSetup();

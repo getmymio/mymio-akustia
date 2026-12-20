@@ -10,6 +10,12 @@ import { resultsMessages } from './locale-results.js';
 import { recipeMessages } from './locale-recipe.js';
 import { lyricVideoMessages } from './locale-lyric-video.js';
 import { songPromptMessages } from './locale-song-prompt.js';
+import { musicMessages } from './locale-music.js';
+import { transformMessages } from './locale-transform.js';
+import { conditioningMessages } from './locale-conditioning.js';
+import { maskMessages } from './locale-masks.js';
+import { videoTrimMessages } from './locale-video-trim.js';
+import { queueReviewMessages } from './locale-queue-review.js';
 
 export const LANGUAGES = Object.freeze({
   en: 'English', pl: 'Polski', de: 'Deutsch', fr: 'Français', it: 'Italiano', sv: 'Svenska', es: 'Español',
@@ -54,7 +60,9 @@ function message(key, language) {
     guideMessages[language]?.[key] ?? staticMessages[language]?.[key] ?? videoMessages[language]?.[key] ??
     splitMessages[language]?.[key] ?? mixMessages[language]?.[key] ??
     renderQueueMessages[language]?.[key] ?? resultsMessages[language]?.[key] ?? recipeMessages[language]?.[key] ??
-    lyricVideoMessages[language]?.[key] ?? songPromptMessages[language]?.[key];
+    lyricVideoMessages[language]?.[key] ?? songPromptMessages[language]?.[key] ?? musicMessages[language]?.[key] ??
+    transformMessages[language]?.[key] ?? conditioningMessages[language]?.[key] ?? maskMessages[language]?.[key] ??
+    videoTrimMessages[language]?.[key] ?? queueReviewMessages[language]?.[key];
 }
 
 export function t(key, values = {}) {

@@ -9,7 +9,6 @@ import platform
 import shutil
 import sys
 from tempfile import TemporaryDirectory
-import wave
 from zipfile import ZipFile
 
 
@@ -140,12 +139,17 @@ def analyze(runtime, models, source, target, options, report, stop, env):
     return json.loads(target.read_text(encoding="utf8"))
 
 
-def write_stems(source, out, turns, options, stop, *, layout=None):
+def write_stems(source, out, turns, options, stop, *, layout=None, analysis=None):
     """Route the original stereo samples once, retaining shared and unassigned audio."""
     from .adapters import _check_cancel
-    with wave.open(str(source), "rb") as audio, ExitStack() as stack:
-        rate, length = audio.getframerate(), audio.getnframes()
-        width = audio.getnchannels() * audio.getsampwidth()
+
+    import numpy as np
+    import soundfile as sf
+
+    with sf.SoundFile(source) as audio, ExitStack() as stack:
+        _stereo_pcm(audio)
+        rate, length = audio.samplerate, audio.frames
+        width = 2 * (3 if audio.subtype == "PCM_24" else 2)
         events = {}
         indices = {}
         for start, end, label in sorted(turns):
@@ -159,10 +163,10 @@ def write_stems(source, out, turns, options, stop, *, layout=None):
             for edge, change in ((first, 1), (last, -1)):
                 events.setdefault(edge, []).append((index, change))
         if not indices:
-            for block in iter(lambda: audio.readframes(8192), b""):
+            for block in audio.blocks(blocksize=8192, dtype="int32"):
                 _check_cancel(stop)
-                if any(block):
-                    audio.rewind()
+                if block.any():
+                    audio.seek(0)
                     break
             else:
                 raise ValueError("No distinct singers were detected. Try a clean vocal track or reduce the minimum turn length.")
@@ -177,7 +181,11 @@ def write_stems(source, out, turns, options, stop, *, layout=None):
         for edge, changes in sorted({**events, length: events.get(length, [])}.items()):
             if edge > cursor:
                 label = next(iter(active)) if len(active) == 1 else 0
-                intervals.append((label, edge - cursor))
+                category = "assigned" if label else "overlap" if active else "unassigned"
+                if intervals and intervals[-1][:2] == (label, category):
+                    intervals[-1] = (label, category, intervals[-1][2] + edge - cursor)
+                else:
+                    intervals.append((label, category, edge - cursor))
                 used.add(label)
             for index, change in changes:
                 count = active.get(index, 0) + change
@@ -193,61 +201,111 @@ def write_stems(source, out, turns, options, stop, *, layout=None):
         def filename(index):
             return f"singer-{numbered[index]:02}.wav" if index else SHARED
         for index in sorted(used):
-            stream = stack.enter_context(wave.open(str(out / filename(index)), "wb"))
-            stream.setparams(audio.getparams())
+            stream = stack.enter_context(sf.SoundFile(out / filename(index), "w", rate, 2, subtype=audio.subtype))
             writers[index] = stream
         if layout is not None:
             positions = {}
             start = 0
-            for label, frames in intervals:
+            for label, _, frames in intervals:
                 positions.setdefault(filename(label), []).append([start, start + frames])
                 start += frames
             layout.write_text(json.dumps(positions), encoding="utf8")
-        for label, frames in intervals:
+        coverage = {}
+        tracking = analysis is not None
+        meter_frames = max(1, rate // 50)
+        block_frames = max(1, 8192 // meter_frames) * meter_frames if tracking else 8192
+
+        for label, category, frames in intervals:
+            audible = 0
             while frames:
                 _check_cancel(stop)
-                size = min(frames, 8192)
-                block = audio.readframes(size)
-                silence = bytes(size * width)
+                size = min(frames, block_frames)
+                block = _read_pcm(audio, size)
+                if tracking:
+                    # Ignore quiet gaps in the report while writing every source sample.
+                    powers = np.square(block, dtype=np.float64).mean(axis=1)
+                    windows, remainder = divmod(size, meter_frames)
+                    window_samples = windows * meter_frames
+                    cutoff = (96 * 65536) ** 2
+                    if windows:
+                        audible += meter_frames * np.count_nonzero(
+                            powers[:window_samples].reshape(windows, meter_frames).mean(axis=1) >= cutoff)
+                    if remainder and powers[window_samples:].mean() >= cutoff:
+                        audible += remainder
+                silence = np.zeros_like(block)
                 for index, writer in writers.items():
-                    writer.writeframesraw(block if index == label else silence)
+                    writer.write(block if index == label else silence)
                 frames -= size
+            if tracking and audible:
+                key = filename(label) if category == "assigned" else category
+                segments, samples = coverage.get(key, (0, 0))
+                coverage[key] = (segments + 1, samples + audible)
+        if tracking:
+            def describe(key):
+                segments, samples = coverage.get(key, (0, 0))
+                return {"sections": segments, "seconds": round(samples / rate, 2)}
+
+            named = {filename(label): describe(filename(label)) for label in sorted(numbered)}
+            analysis.update(detected_singers=len(indices), exported_singers=len(numbered),
+                            expected_singers=options.get("singers") or None,
+                            overlap=describe("overlap"), unassigned=describe("unassigned"),
+                            tracks=named)
         return [filename(index) for index in sorted(used, key=lambda index: index or MAX_SINGERS + 1)]
 
 
 def keep_turns(converted, original, target, spans, stop):
     """Drop any generated sound outside the original singer's assigned turns."""
     from .adapters import _check_cancel
-    with wave.open(str(converted), "rb") as audio, wave.open(str(original), "rb") as guide, \
-            wave.open(str(target), "wb") as out:
-        out.setparams(audio.getparams())
-        frames = audio.getnframes()
-        width = audio.getnchannels() * audio.getsampwidth()
-        if spans is None:
-            # Earlier split jobs stored the mask directly in the WAV samples.
-            import numpy as np
 
-            for first in range(0, frames, 8192):
-                _check_cancel(stop)
-                count = min(8192, frames - first)
-                block = np.frombuffer(audio.readframes(count), dtype="<i2").reshape(count, -1).copy()
-                source = np.frombuffer(guide.readframes(count), dtype="<i2").reshape(count, -1)
-                block[~source.any(axis=1)] = 0
-                out.writeframesraw(block.tobytes())
-            return
+    import soundfile as sf
 
-        cursor = 0
-        boundaries = [*spans, (frames, frames)]
-        for first, last in boundaries:
-            _check_cancel(stop)
-            for keep, size in ((False, first - cursor), (True, last - first)):
-                while size > 0:
+    with sf.SoundFile(converted) as audio, sf.SoundFile(original) as guide:
+        _stereo_pcm(audio)
+        _stereo_pcm(guide)
+        frames = audio.frames
+        if (audio.samplerate, frames) != (guide.samplerate, guide.frames):
+            raise ValueError("The converted vocal and singer guide use different timelines.")
+        with sf.SoundFile(target, "w", audio.samplerate, 2, format="WAV", subtype=audio.subtype) as out:
+            if spans is None:
+                # Earlier split jobs stored the mask directly in the WAV samples.
+                for first in range(0, frames, 8192):
                     _check_cancel(stop)
-                    batch = min(size, 8192)
-                    block = audio.readframes(batch)
-                    out.writeframesraw(block if keep else bytes(batch * width))
-                    size -= batch
-            cursor = last
+                    count = min(8192, frames - first)
+                    block = _read_pcm(audio, count)
+                    source = _read_pcm(guide, count)
+                    block[~source.any(axis=1)] = 0
+                    out.write(block)
+                return
+
+            cursor = 0
+            for first, last in [*spans, (frames, frames)]:
+                _check_cancel(stop)
+                if not cursor <= first <= last <= frames:
+                    raise ValueError("The saved singer turns do not fit this track.")
+                for keep, size in ((False, first - cursor), (True, last - first)):
+                    while size:
+                        _check_cancel(stop)
+                        batch = min(size, 8192)
+                        block = _read_pcm(audio, batch)
+                        if not keep:
+                            block.fill(0)
+                        out.write(block)
+                        size -= batch
+                cursor = last
+
+
+def _stereo_pcm(audio):
+    if audio.channels != 2 or audio.format not in ("WAV", "WAVEX", "RF64") or audio.subtype not in ("PCM_16", "PCM_24"):
+        raise ValueError("Choose a stereo 16- or 24-bit PCM WAV for singer processing.")
+
+
+def _read_pcm(audio, frames):
+    # libsndfile left-aligns both 16- and 24-bit words in int32. This keeps
+    # every source bit while reading a bounded block.
+    block = audio.read(frames, dtype="int32", always_2d=True)
+    if len(block) != frames:
+        raise ValueError("The singer audio ended before all expected samples could be read.")
+    return block
 
 
 def conversion_regions(spans, frames, rate):
@@ -268,15 +326,18 @@ def conversion_regions(spans, frames, rate):
 
 def checkpoint_regions(regions, frames, rate, seconds):
     """Bound each render while retaining overlap for a smooth join."""
-    limit = max(5, seconds) * rate
+    limit = round(max(5, seconds) * rate)
     overlap = rate // 4
     parts = []
     for first, last in regions or [(0, frames)]:
-        while last - first > limit + overlap:
-            end = first + limit
+        while last - first > limit:
+            # Split a short remainder evenly so the final render has enough vocal context.
+            size = min(limit, (last - first + overlap + 1) // 2) if last - first <= limit + rate else limit
+            end = first + size
             parts.append((first, end))
             first = end - overlap
-        parts.append((first, last))
+        if first < last:
+            parts.append((first, last))
     return parts
 
 
@@ -285,41 +346,53 @@ def assemble_regions(parts, target, frames, rate, stop):
     from .adapters import _check_cancel
 
     import numpy as np
+    import soundfile as sf
 
-    with wave.open(str(target), "wb") as output:
-        output.setparams((2, 2, rate, frames, "NONE", "not compressed"))
-
+    parts = list(parts)
+    subtypes = set()
+    for first, last, path in parts:
+        _check_cancel(stop)
+        fragment = sf.info(path)
+        _stereo_pcm(fragment)
+        if fragment.samplerate != rate or fragment.frames != last - first or not 0 <= first < last <= frames:
+            raise ValueError("A converted audio section changed the track length.")
+        subtypes.add(fragment.subtype)
+    subtype = "PCM_24" if "PCM_24" in subtypes else "PCM_16"
+    quantum = 256 if subtype == "PCM_24" else 65536
+    with sf.SoundFile(target, "w", rate, 2, format="WAV", subtype=subtype) as output:
         def silence(count):
             while count:
                 _check_cancel(stop)
                 batch = min(8192, count)
-                output.writeframesraw(bytes(4 * batch))
+                output.write(np.zeros((batch, 2), dtype=np.int32))
                 count -= batch
 
         cursor = 0
         tail = None
         for index, (first, last, path) in enumerate(parts):
+            if first < cursor or (tail is not None and first != cursor):
+                raise ValueError("The saved audio sections do not join on the original timeline.")
             if first > cursor:
                 silence(first - cursor)
-            with wave.open(str(path), "rb") as fragment:
-                if fragment.getnframes() != last - first:
-                    raise ValueError("A converted audio section changed the track length.")
+            with sf.SoundFile(path) as fragment:
                 overlap = 0
                 if tail is not None:
                     overlap = len(tail)
-                    head = np.frombuffer(fragment.readframes(overlap), dtype="<i2").reshape(-1, 2)
-                    fade = np.linspace(0, 1, overlap, dtype=np.float32)[:, None]
-                    blended = np.rint(tail * (1 - fade) + head * fade).astype("<i2")
-                    output.writeframesraw(blended.tobytes())
+                    head = _read_pcm(fragment, overlap)
+                    fade = np.linspace(0, 1, overlap)[:, None]
+                    blended = np.rint((tail * (1 - fade) + head * fade) / quantum) * quantum
+                    output.write(blended.astype(np.int32))
                 next_start = parts[index + 1][0] if index + 1 < len(parts) else last
                 keep = max(0, last - next_start)
                 remaining = last - first - overlap - keep
+                if remaining < 0:
+                    raise ValueError("The saved audio sections overlap more than once.")
                 while remaining:
                     _check_cancel(stop)
                     batch = min(8192, remaining)
-                    output.writeframesraw(fragment.readframes(batch))
+                    output.write(_read_pcm(fragment, batch))
                     remaining -= batch
-                tail = np.frombuffer(fragment.readframes(keep), dtype="<i2").reshape(-1, 2) if keep else None
+                tail = _read_pcm(fragment, keep) if keep else None
             cursor = last - keep
         silence(frames - cursor)
 

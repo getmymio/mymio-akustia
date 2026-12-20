@@ -55,6 +55,7 @@
 .queue-group .job-heading h5 { margin: 0; font-size: .9rem; font-weight: 550; }
 .queue-group .job-heading .badge { line-height: 1.5; }
 .queue-group .job-time { color: var(--muted); font-size: .78rem; }
+.job-timestamps { display: flex; column-gap: 12px; flex-wrap: wrap; }
 .queue-group .job-state { grid-column: 1; }
 .queue-group .job-actions:not(:empty) { grid-column: 2; grid-row: 1 / span 2; justify-content: end; margin: 0; }
 .queue-group .job-actions .button { min-height: 34px; padding-block: 5px; }

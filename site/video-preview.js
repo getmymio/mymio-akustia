@@ -94,7 +94,7 @@ function paintArtwork(context, image, time, settings, power) {
 function soundtrackSignal(player) {
   const signal = { power: 0, wave: new Float32Array(samplesPerWave), bands: new Float32Array(bandCount) };
   let context;
-  let analyser;
+  let analysers;
   let samples;
   let frequencies;
   let edges;
@@ -122,15 +122,21 @@ function soundtrackSignal(player) {
     }
     try {
       context = new Audio();
-      analyser = context.createAnalyser();
-      analyser.fftSize = fftSize;
-      analyser.smoothingTimeConstant = 0;
-      analyser.connect(context.destination);
-      context.createMediaElementSource(player).connect(analyser);
-      samples = new Float32Array(fftSize);
-      frequencies = new Float32Array(analyser.frequencyBinCount);
+      const input = context.createMediaElementSource(player);
+      const splitter = context.createChannelSplitter(2);
+      input.connect(context.destination);
+      input.connect(splitter);
+      analysers = [0, 1].map(channel => {
+        const analyser = context.createAnalyser();
+        analyser.fftSize = fftSize;
+        analyser.smoothingTimeConstant = 0;
+        splitter.connect(analyser, channel);
+        return analyser;
+      });
+      samples = analysers.map(() => new Float32Array(fftSize));
+      frequencies = analysers.map(analyser => new Float32Array(analyser.frequencyBinCount));
       edges = Uint16Array.from({ length: bandCount + 1 }, (_unused, index) =>
-        Math.min(frequencies.length - 1, Math.floor(45 * (12000 / 45) ** (index / bandCount) * fftSize / context.sampleRate)));
+        Math.min(frequencies[0].length - 1, Math.floor(45 * (12000 / 45) ** (index / bandCount) * fftSize / context.sampleRate)));
       resume();
     } catch {
       void context?.close().catch(() => {});
@@ -149,28 +155,33 @@ function soundtrackSignal(player) {
     previousFrame = frame;
     previousStyle = style;
     if (reactive || style === 'waveform') {
-      analyser.getFloatTimeDomainData(samples);
-      if (reactive) {
+      const energies = analysers.map((analyser, index) => {
+        const channel = samples[index];
+        analyser.getFloatTimeDomainData(channel);
         let squares = 0;
-        for (const sampleValue of samples) squares += sampleValue ** 2;
-        const power = Math.min(1, Math.sqrt(squares / samples.length) * 4);
+        for (const sampleValue of channel) squares += sampleValue ** 2;
+        return squares / channel.length;
+      });
+      const loudest = energies[1] > energies[0] ? 1 : 0;
+      if (reactive) {
+        const power = Math.min(1, Math.sqrt(energies[loudest]) * 4);
         const rate = power > signal.power ? .54 : .2;
         signal.power += (power - signal.power) * (1 - (1 - rate) ** elapsed);
       }
       if (style === 'waveform') {
         for (let index = 0; index < samplesPerWave; index += 1) {
-          const sampleValue = samples[Math.round(index * (fftSize - 1) / (samplesPerWave - 1))];
+          const sampleValue = samples[loudest][Math.round(index * (fftSize - 1) / (samplesPerWave - 1))];
           signal.wave[index] = clip(sampleValue * 2.8, -1, 1);
         }
       }
     }
     if (style === 'bars' || style === 'circle') {
-      analyser.getFloatFrequencyData(frequencies);
+      analysers.forEach((analyser, channel) => analyser.getFloatFrequencyData(frequencies[channel]));
       for (let index = 0; index < bandCount; index += 1) {
         const start = edges[index];
         const end = Math.max(start + 1, edges[index + 1]);
         let peak = -Infinity;
-        for (let bin = start; bin < end; bin += 1) peak = Math.max(peak, frequencies[bin]);
+        for (let bin = start; bin < end; bin += 1) peak = Math.max(peak, frequencies[0][bin], frequencies[1][bin]);
         signal.bands[index] = clip((peak + 74) / 54, 0, 1);
       }
     }

@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from math import isfinite
+import re
 from statistics import median
 import unicodedata
 
@@ -15,6 +16,12 @@ MAX_LYRICS_LENGTH = 12_000
 MAX_WORDS = 3_000
 MAX_RECOGNIZED_WORDS = 4_800
 EFFECTS = ("karaoke", "highlight", "fade", "typewriter", "none")
+SECTION = re.compile(
+    r"^(intro|verse|pre[ -]?chorus|chorus|post[ -]?chorus|bridge|outro|solo|instrumental(?: solo| break| bridge)?|"
+    r"interlude|breakdown|break|hook|refrain|drop|build|coda|spoken(?: word)?|ad[ -]?libs?)\b.*$", re.IGNORECASE,
+)
+HEADER = re.compile(r"^\s*\[([^]\n]{1,60})\](.*)$")
+REPEAT = re.compile(r"\s+[x×]\s*([2-4])$", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -23,6 +30,7 @@ class SpokenWord:
     start: float
     end: float
     estimated: bool = False
+    confidence: float = .95
 
 
 def _finite(value):
@@ -78,10 +86,13 @@ def _source_words(items, duration):
             start, end = bounds
             count = len(tokens)
             probability = candidate.get("probability")
-            estimated = count != 1 or (_finite(probability) and probability < .45)
+            estimate = count != 1 or (_finite(probability) and probability < .45)
+            confidence = max(0.0, min(1.0, probability)) if _finite(probability) else .95
+            if count != 1:
+                confidence = min(confidence, .55)
             for index, token in enumerate(tokens):
                 result.append(SpokenWord(token, start + (end - start) * index / count,
-                                         start + (end - start) * (index + 1) / count, estimated))
+                                         start + (end - start) * (index + 1) / count, estimate, confidence))
         if isinstance(words, (tuple, list)) and before == len(result):
             bounds = _time_bounds(item, duration)
             if bounds and _text(item.get("text")):
@@ -89,14 +100,14 @@ def _source_words(items, duration):
                 start, end = bounds
                 for index, token in enumerate(tokens):
                     result.append(SpokenWord(token, start + (end - start) * index / len(tokens),
-                                             start + (end - start) * (index + 1) / len(tokens), True))
+                                             start + (end - start) * (index + 1) / len(tokens), True, .5))
         if len(result) > MAX_RECOGNIZED_WORDS:
             raise ValueError("Too many recognized words. Try a shorter section of the song.")
     ordered = []
     for word in sorted(result, key=lambda item: (item.start, item.end)):
         start = max(word.start, ordered[-1].end if ordered else 0.0)
         if word.end > start:
-            ordered.append(SpokenWord(word.text, start, word.end, word.estimated))
+            ordered.append(SpokenWord(word.text, start, word.end, word.estimated, word.confidence))
     return ordered
 
 
@@ -216,8 +227,10 @@ def _recognizer_lines(words):
             groups.append(current)
         current.append(word)
     return [{"text": " ".join(word.text for word in group), "start": group[0].start, "end": group[-1].end,
-             "words": [{"text": word.text, "start": word.start, "end": word.end} for word in group],
-             "needs_review": any(word.estimated for word in group)}
+             "words": [{"text": word.text, "start": word.start, "end": word.end, "confidence": word.confidence}
+                       for word in group],
+             "needs_review": any(word.estimated or word.confidence < .65 for word in group),
+             "confidence": sum(word.confidence for word in group) / len(group)}
             for group in groups if group]
 
 
@@ -230,6 +243,44 @@ def validate_lyrics(lyrics):
     return lines
 
 
+def sectioned_lyrics(lyrics):
+    """Keep authored words and treat bracketed directions as timeline metadata."""
+    result, body, remembered = [], [], {}
+    section_name = section_type = None
+    repetitions = 1
+
+    def finish_section():
+        if body:
+            if section_type in {"chorus", "hook", "refrain"}:
+                remembered[section_type] = body[:]
+        elif section_type in remembered:
+            body.extend(remembered[section_type])
+        for _ in range(repetitions):
+            result.extend((text, section_name) for text in body)
+        body.clear()
+
+    for line in validate_lyrics(lyrics):
+        match = HEADER.match(line)
+        if match:
+            header, remaining = match.groups()
+            header = header.strip()
+            if section_match := SECTION.fullmatch(header):
+                finish_section()
+                section_type = section_match.group(1).casefold()
+                repeated = REPEAT.search(header)
+                section_name = header[:repeated.start()] if repeated else header
+                repetitions = int(repeated[1]) if repeated else 1
+            if not remaining.strip():
+                continue
+            line = remaining.lstrip()
+        if _key(line):
+            body.append(line)
+    finish_section()
+    if len(result) > MAX_LINES or sum(len(text) for text, _ in result) > MAX_LYRICS_LENGTH:
+        raise ValueError("Repeated sections expand beyond the lyric sheet limit. Enter fewer repeats.")
+    return result
+
+
 def align_lyrics(segments, lyrics, duration):
     """Return seconds aligned to the source and flag timing that needs a listening pass."""
     duration = _duration(duration)
@@ -239,37 +290,63 @@ def align_lyrics(segments, lyrics, duration):
         segments = segments.get("cues", segments.get("segments", segments.get("words", [])))
     if not isinstance(segments, (tuple, list)):
         raise ValueError("The local recognizer did not return a lyric timeline.")
-    lines = validate_lyrics(lyrics)
+    lines = sectioned_lyrics(lyrics)
     spoken = _source_words(segments, duration)
+    unplaced = []
     if not lines:
         if not spoken:
             raise ValueError("No timed vocals were recognized. Try a cleaner vocal stem or enter the lyrics.")
         draft = _recognizer_lines(spoken)
         matched, total = sum(not word.estimated for word in spoken), len(spoken)
     else:
-        authored = [[token for token in line.split() if _key(token)] or [line] for line in lines]
+        authored = [[token for token in line.split() if _key(token)] or [line] for line, _ in lines]
         expected = [_key(word) for tokens in authored for word in tokens]
         if len(expected) > MAX_WORDS:
             raise ValueError("Use up to 3,000 words in the lyric sheet.")
         heard = [_key(word.text) for word in spoken]
         anchors = _anchors(expected, heard)
         known = {index for index, source in anchors.items() if not spoken[source].estimated}
+        confidence = {index: spoken[source].confidence for index, source in anchors.items()}
         assigned = {index: (spoken[source].start, spoken[source].end)
                     for index, source in anchors.items()}
-        assigned.update(_approximate_spans(expected, heard, spoken, anchors))
+        approximations = dict(_approximate_spans(expected, heard, spoken, anchors))
+        confidence.update((index, .6) for index in approximations)
+        assigned.update(approximations)
         _fill_unknown(expected, spoken, assigned, duration)
         draft = []
         cursor = 0
-        for line, tokens in zip(lines, authored):
+        previous = 0.0
+        for (line, section), tokens in zip(lines, authored):
             indices = range(cursor, cursor + len(tokens))
-            words = [{"text": token, "start": assigned[index][0], "end": assigned[index][1]}
-                     for index, token in zip(indices, tokens) if _key(token) and assigned[index][1] > assigned[index][0]]
-            draft.append({"text": line, "start": assigned[cursor][0], "end": assigned[indices[-1]][1],
-                          "words": words, "needs_review": not all(index in known for index in indices)})
+            start = min(duration, max(previous, assigned[cursor][0]))
+            end = min(duration, assigned[indices[-1]][1])
             cursor += len(tokens)
+            if end - start < .001:
+                unplaced.append({"text": line, **({"section": section} if section else {})})
+                continue
+            words = []
+            next_start = start
+            for index, token in zip(indices, tokens):
+                before, after = assigned[index]
+                before, after = max(next_start, before), min(end, after)
+                if _key(token) and after > before:
+                    words.append({"text": token, "start": before, "end": after,
+                                  "confidence": confidence.get(index, .2 if spoken else 0.0)})
+                    next_start = after
+            score = sum(confidence.get(index, .2 if spoken else 0.0) for index in indices) / len(tokens)
+            entry = {"text": line, "start": start, "end": end, "words": words,
+                     "needs_review": score < .65 or not all(index in known for index in indices), "confidence": score}
+            if section:
+                entry["section"] = section
+            draft.append(entry)
+            previous = end
         matched, total = len(known), len(expected)
     result = {"duration": duration, "lines": validate_timeline(draft, duration),
               "matched_words": matched, "total_words": total}
+    if unplaced:
+        result.update(unplaced_lines=len(unplaced), unplaced=unplaced)
+    if matched < total or result.get("unplaced_lines") or any(line["confidence"] < .65 for line in draft):
+        result["review_code"] = "alignment_low_confidence"
     if _text(language, 32):
         result["language"] = language
     return result
@@ -313,12 +390,19 @@ def validate_timeline(lines, duration):
                 raise ValueError("Word timings must be in order and within their lyric line.")
             begin, finish = max(word_before, begin), min(end, finish)
             if finish > begin:
-                timed.append({"text": word["text"], "start": begin, "end": finish})
+                entry = {"text": word["text"], "start": begin, "end": finish}
+                _copy_confidence(word, entry)
+                timed.append(entry)
                 word_before = finish
         cue = {"text": item["text"], "start": start, "end": end, "words": timed,
                "needs_review": item.get("needs_review") is True}
         if effect is not None:
             cue["effect"] = effect
+        if section := item.get("section"):
+            if not _text(section, 60):
+                raise ValueError("Choose a valid lyric section name.")
+            cue["section"] = section
+        _copy_confidence(item, cue)
         characters += len(cue["text"])
         count += len(words)
         previous = end
@@ -326,3 +410,10 @@ def validate_timeline(lines, duration):
     if characters > MAX_LYRICS_LENGTH or count > MAX_WORDS:
         raise ValueError("Use up to 12,000 characters and 3,000 timed words.")
     return result
+
+
+def _copy_confidence(source, result):
+    if (confidence := source.get("confidence")) is not None:
+        if not _finite(confidence) or not 0 <= confidence <= 1:
+            raise ValueError("Lyric confidence must be between zero and one.")
+        result["confidence"] = float(confidence)

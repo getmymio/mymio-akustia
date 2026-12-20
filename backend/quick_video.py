@@ -1,5 +1,6 @@
 """Export a song and locally selected artwork as an MP4."""
 
+from math import ceil, floor, isfinite
 from pathlib import Path
 import re
 
@@ -26,12 +27,82 @@ PNG = b"\x89PNG\r\n\x1a\n"
 JPEG = b"\xff\xd8\xff"
 ASSETS = Path(__file__).resolve().parent.parent / "site" / "quick-video"
 CARDS = ("01-created.png", "02-what-is-mymio.png", "03-addons.png", "04-support.png")
+CROP_MIN_SIZE = .05
+CROP_FIELDS = ("x", "y", "width", "height")
+# FFmpeg reports an inspected MP4's duration to the nearest centisecond.
+TRIM_END_TOLERANCE = .005001
+MIN_TRIM_DURATION = 1 / FPS
+
+
+def normalize_trim(trim, duration):
+    """Validate the range on the source clock, returning None for a full-length export."""
+    if trim is None:
+        return None
+    if (not isinstance(trim, dict) or set(trim) != {"start", "end"}
+            or any(type(value) not in (int, float) or not isfinite(value) for value in trim.values())):
+        raise ValueError("Enter a start and end time in seconds.")
+    if type(duration) not in (int, float) or not isfinite(duration) or duration <= 0:
+        raise ValueError("Akustia could not determine the video length.")
+    start, end = float(trim["start"]), float(trim["end"])
+    if start < 0 or start >= end or end > duration + TRIM_END_TOLERANCE:
+        raise ValueError("Choose a start before the end, within the video.")
+    end = min(end, duration)
+    if start == 0 and end == duration:
+        return None
+    if end - start < MIN_TRIM_DURATION - 1e-8:
+        raise ValueError("Keep at least one video frame in the trim.")
+    return {"start": start, "end": end}
+
+
+def _trim_filters(trim, total_frames):
+    duration = trim["end"] - trim["start"]
+    first = floor(trim["start"] * FPS + 1e-8)
+    length = ceil(duration * FPS - 1e-8)
+    last = min(total_frames, first + length)
+    return (
+        f"trim=start_frame={first}:end_frame={last},setpts=PTS-STARTPTS",
+        f"atrim=start={trim['start']:.9f}:end={trim['end']:.9f},asetpts=PTS-STARTPTS",
+        last - first,
+    )
+
+
+def normalize_crop(crop):
+    """Validate the normalized crop rectangle used by the preview and encoder."""
+    if crop is None:
+        return None
+    if (not isinstance(crop, dict) or set(crop) != set(CROP_FIELDS) or
+            any(type(value) not in (int, float) or not 0 <= value <= 1 for value in crop.values())):
+        raise ValueError("Choose a crop inside the video frame.")
+    x, y, width, height = (float(crop[field]) for field in CROP_FIELDS)
+    if (width < CROP_MIN_SIZE or height < CROP_MIN_SIZE or
+            x + width > 1 + 1e-8 or y + height > 1 + 1e-8):
+        raise ValueError("Keep the crop inside the frame and at least 5% wide and tall.")
+    if x == y == 0 and width == height == 1:
+        return None
+    return {"x": min(x, 1 - width), "y": min(y, 1 - height), "width": width, "height": height}
+
+
+def crop_pixels(crop, width, height):
+    """Map normalized edges onto the H.264 chroma sample grid."""
+    crop = normalize_crop(crop)
+    if crop is None:
+        return 0, 0, width, height
+
+    def span(start, size, resolution):
+        limit = resolution - resolution % 2
+        first = min(limit - 2, floor(start * resolution / 2 + .5) * 2)
+        end = min(limit, max(first + 2, floor((start + size) * resolution / 2 + .5) * 2))
+        return first, end - first
+
+    x, cropped_width = span(crop["x"], crop["width"], width)
+    y, cropped_height = span(crop["y"], crop["height"], height)
+    return x, y, cropped_width, cropped_height
 
 
 def validate(mode, position, transition, images, *, motion="none", motion_speed="normal",
              bounce_size=20, background="#161616", aspect="landscape", audio_motion_strength=45,
              visualizer="none", visualizer_palette="ice", visualizer_position="lower",
-             background_only=False):
+             background_only=False, crop=None):
     if (mode not in ("cards", "artwork") or position not in POSITIONS
             or not isinstance(transition, str) or transition not in TRANSITIONS):
         raise ValueError("Choose a supported video layout, label position and transition.")
@@ -57,6 +128,7 @@ def validate(mode, position, transition, images, *, motion="none", motion_speed=
         raise ValueError(f"Choose between 1 and {MAX_IMAGES} images.")
     if any(len(image) > IMAGE_LIMIT or not image.startswith((JPEG, PNG)) for image in images):
         raise ValueError("An image could not be prepared. Choose a valid PNG, JPEG or WebP image.")
+    normalize_crop(crop)
 
 
 def label_filter(position, width, height):
@@ -95,29 +167,173 @@ def _seconds(frames):
     return f"{frames / FPS:.8f}"
 
 
+def timeline(duration, image_count, mode, transition):
+    """Compile one frame plan for the editor and the MP4 renderer."""
+    if (type(duration) not in (int, float) or not isfinite(duration) or not 0 < duration <= 600
+            or type(image_count) is not int or not 0 <= image_count <= MAX_IMAGES
+            or mode not in ("cards", "artwork") or transition not in TRANSITIONS):
+        raise ValueError("Choose a supported video timeline and soundtrack up to ten minutes.")
+    total = max(1, ceil(duration * FPS - 1e-8))
+    card_frames = min(5 * FPS, total // 10) if mode == "cards" else 0
+    start, end = len(CARDS) * card_frames, total - card_frames
+    content = end - start
+    image_count = max(1, image_count)
+    if content < image_count:
+        raise ValueError("The audio is too short for that many images.")
+    overlap = min(round(.65 * FPS), content // image_count // 3) if TRANSITIONS[transition] and image_count > 1 else 0
+    edges = [round(index * content / image_count) for index in range(image_count + 1)]
+    return {"fps": FPS, "total_frames": total, "content_start": start, "content_end": end,
+            "card_frames": card_frames, "cards": list(CARDS) if card_frames else [],
+            "edges": edges, "overlap_frames": overlap}
+
+
+def _media_duration(details):
+    duration_info = re.search(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", details)
+    if duration_info is None:
+        return -1
+    hours, minutes, seconds = map(float, duration_info.groups())
+    return hours * 3600 + minutes * 60 + seconds
+
+
+def _verify_video(media, target, duration, width, height, stop):
+    if not target.is_file() or target.stat().st_size < 1024:
+        raise ValueError("The video encoder produced an empty file. Try different images.")
+    # The bundled audio tools include FFmpeg. Check both mapped streams and sample
+    # the final video without adding a second full-length transcode or requiring FFprobe.
+    diagnostic = media(["-xerror", "-threads", "1", "-ss", f"{max(0, duration - .24):.6f}",
+                        "-i", target, "-map", "0:v:0", "-map", "0:a:0", "-t", "0.16",
+                        "-f", "null", "-"], stop,
+                       "The finished MP4 could not be decoded. Try rendering the video again.",
+                       capture=True, timeout=30)
+    details = diagnostic.split("Stream mapping:", 1)[0]
+    if (not re.search(rf"Video: h264[^\n]*\b{width}x{height}\b", details)
+            or not re.search(r"Audio: aac\b", details)
+            or abs(_media_duration(details) - duration) > 1 / FPS + .025
+            or not any(int(frame) for frame in re.findall(r"frame=\s*(\d+)", diagnostic))):
+        raise ValueError("The finished MP4 does not match the soundtrack or video settings.")
+
+
+def inspect_video(media, source, stop):
+    error = "Akustia could not read the finished video and soundtrack."
+    diagnostic = media(["-protocol_whitelist", "file", "-threads", "1", "-i", source,
+                        "-map", "0:v:0", "-map", "0:a:0", "-t", "0.12", "-f", "null", "-"],
+                       stop, error, capture=True, timeout=30)
+    details = diagnostic.split("Stream mapping:", 1)[0]
+    size = re.search(r"Video: h264[^\n]*?, (\d+)x(\d+)(?=[,\s])", details)
+    duration = _media_duration(details)
+    if size is None or not 0 < duration <= 601 or not re.search(r"Audio: aac\b", details):
+        raise ValueError(error)
+    width, height = map(int, size.groups())
+    if min(width, height) < 2 or width * height > 8294400:
+        raise ValueError(error)
+    return {"width": width, "height": height, "duration": duration}
+
+
+def render_crop(media, source, crop, work, stop, *, report=None):
+    crop = normalize_crop(crop)
+    if crop is None:
+        raise ValueError("Select a smaller region before saving a cropped version.")
+    if report:
+        report("Preparing video", 6, "Checking the original video and soundtrack.")
+    info = inspect_video(media, source, stop)
+    x, y, width, height = crop_pixels(crop, info["width"], info["height"])
+    if x == y == 0 and (width, height) == (info["width"], info["height"]):
+        raise ValueError("Select a smaller region before saving a cropped version.")
+    duration = info["duration"]
+    target = work / "out" / "quick-video.mp4"
+    options = {}
+    if report:
+        report("Rendering video", 14, "Encoding the cropped video.")
+        options["progress"] = lambda frames: report("Rendering video", min(98, 14 + round(84 * frames / (duration * FPS))),
+                                                     "Encoding the cropped video.")
+    media(["-protocol_whitelist", "file", "-i", source, "-map", "0:v:0", "-map", "0:a:0",
+           "-vf", f"crop={width}:{height}:{x}:{y},setsar=1,format=yuv420p", "-fps_mode", "passthrough",
+           "-c:v", "libx264", "-threads:v", "4", "-preset", "veryfast", "-crf", "20",
+           "-c:a", "copy", "-movflags", "+faststart", target],
+          stop, "The cropped video could not be saved. Try rendering it again.",
+          timeout=max(180, 90 + duration * 8), **options)
+    if report:
+        report("Rendering video", 99, "Checking that the video and soundtrack play correctly.")
+    _verify_video(media, target, duration, width, height, stop)
+    return [target.name]
+
+
+def render_trim(media, source, trim, work, stop, *, report=None, crop=None):
+    if report:
+        report("Preparing video", 6, "Checking the original video and soundtrack.")
+    info = inspect_video(media, source, stop)
+    trim = normalize_trim(trim, info["duration"])
+    if trim is None:
+        raise ValueError("Choose a shorter time range before saving a trimmed version.")
+    total = ceil(info["duration"] * FPS - 1e-8)
+    video_filter, audio_filter, frames = _trim_filters(trim, total)
+    x, y, width, height = crop_pixels(crop, info["width"], info["height"])
+    if crop is not None:
+        video_filter += f",crop={width}:{height}:{x}:{y},setsar=1,format=yuv420p"
+    duration = trim["end"] - trim["start"]
+    target = work / "out" / "quick-video.mp4"
+    options = {}
+    if report:
+        report("Rendering video", 14, "Encoding the trimmed video and soundtrack.")
+        options["progress"] = lambda count: report("Rendering video", min(98, 14 + round(84 * count / frames)),
+                                                   "Encoding the trimmed video and soundtrack.")
+    media(["-protocol_whitelist", "file", "-i", source, "-map", "0:v:0", "-map", "0:a:0",
+           "-vf", video_filter, "-af", audio_filter, "-fps_mode", "passthrough",
+           "-c:v", "libx264", "-threads:v", "4", "-preset", "veryfast", "-crf", "20",
+           "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", target],
+          stop, "The trimmed video could not be saved. Try rendering it again.",
+          timeout=max(180, 90 + info["duration"] * 8), **options)
+    if report:
+        report("Rendering video", 99, "Checking that the video and soundtrack play correctly.")
+    _verify_video(media, target, duration, width, height, stop)
+    return [target.name]
+
+
+def render_edit(media, source, adjustments, work, stop, *, report=None):
+    crop = adjustments.get("crop")
+    if trim := adjustments.get("trim"):
+        return render_trim(media, source, trim, work, stop, report=report, crop=crop)
+    return render_crop(media, source, crop, work, stop, report=report)
+
+
 def render(media, source, duration, images, mode, position, transition, work, stop, *,
            motion="none", motion_speed="normal", bounce_size=20, background="#161616", aspect="landscape",
            lyrics=None, lyric_marker=None, audio_motion_strength=45,
-           visualizer="none", visualizer_palette="ice", visualizer_position="lower", background_only=False):
-    total = max(1, round(duration * FPS))
-    card_frames = min(5 * FPS, total // 10) if mode == "cards" else 0
-    content_start, content_end = len(CARDS) * card_frames, total - card_frames
+           visualizer="none", visualizer_palette="ice", visualizer_position="lower", background_only=False,
+           report=None, verify=None, crop=None, trim=None):
+    plan = timeline(duration, len(images), mode, transition)
+    trim = normalize_trim(trim, duration)
+    total = plan["total_frames"]
+    card_frames = plan["card_frames"]
+    content_start, content_end = plan["content_start"], plan["content_end"]
     content = content_end - content_start
-    image_count = max(1, len(images))
-    if content < image_count:
-        raise ValueError("The audio is too short for that many images.")
     effect = TRANSITIONS[transition]
-    overlap = min(round(.65 * FPS), content // image_count // 3) if effect else 0
-    edges = [round(index * content / image_count) for index in range(image_count + 1)]
+    overlap = plan["overlap_frames"]
+    edges = plan["edges"]
     args, filters = ["-filter_complex_threads", "2"], []
     picture_count = 0
     width, height = ASPECTS[aspect]
+    x, y, output_width, output_height = crop_pixels(crop, width, height)
+    format_video = "format=yuv420p"
+    if (x, y, output_width, output_height) != (0, 0, width, height):
+        format_video = f"crop={output_width}:{output_height}:{x}:{y},setsar=1,{format_video}"
+    render_duration = duration
+    output_frames = total
+    audio_options = []
+    if trim:
+        # Slice after compositing so text, image movement and visualizers still share the source clock.
+        video_filter, audio_filter, output_frames = _trim_filters(trim, total)
+        format_video = f"{video_filter},{format_video}"
+        audio_options = ["-af", audio_filter]
+        render_duration = trim["end"] - trim["start"]
     short = min(width, height)
     speed = SPEEDS[motion_speed]
     color = "0x" + background[1:]
     canvas = f"color=c={color}:s={width}x{height}:r={FPS}"
     has_visualizer = visualizer != "none"
     has_audio_motion = motion == "audio-reactive"
+    if report and (has_visualizer or has_audio_motion):
+        report("Preparing video", 9, "Analyzing the soundtrack for audio effects.")
     signal = quick_video_reactive.analyze(source, total, FPS, visualizer, stop) if has_visualizer or has_audio_motion else None
 
     def picture(path, frames, *, source_format=None, start=0):
@@ -185,7 +401,7 @@ def render(media, source, duration, images, mode, position, transition, work, st
         artwork = "[artwork]"
 
     if card_frames:
-        intro = [picture(ASSETS / card, card_frames) for card in CARDS]
+        intro = [picture(ASSETS / card, card_frames) for card in plan["cards"]]
         filters.append(f"{intro[-1]}split[early][late]")
         sequence = "".join(intro[:-1]) + "[early]" + artwork + "[late]"
         filters.append(f"{sequence}concat=n={len(CARDS) + 2}:v=1:a=0[composed]")
@@ -203,7 +419,7 @@ def render(media, source, duration, images, mode, position, transition, work, st
     has_lyrics = lyrics is not None or lyric_marker is not None
     uses_script = has_lyrics or has_visualizer or has_audio_motion
     if not uses_script:
-        filters.append(f"{clock},format=yuv420p[video]")
+        filters.append(f"{clock},{format_video}[video]")
         graph = ["-filter_complex", ";".join(filters)]
     else:
         if has_visualizer:
@@ -220,16 +436,25 @@ def render(media, source, duration, images, mode, position, transition, work, st
                                                      duration, plan, lyric_marker)
         else:
             layer = f"{clock},"
-        filters.append(f"{layer}format=yuv420p[video]")
+        filters.append(f"{layer}{format_video}[video]")
         script = work / "video.ffgraph"
         script.write_text(";".join(filters), encoding="utf-8")
         graph = ["-/filter_complex", script]
     args.extend(["-i", source, *graph, "-map", "[video]",
-                 "-map", f"{picture_count}:a:0", "-r", str(FPS), "-c:v", "libx264",
+                 "-map", f"{picture_count}:a:0", *audio_options, "-r", str(FPS), "-c:v", "libx264",
                  "-threads:v", "4", "-preset", "veryfast", "-tune", "stillimage", "-crf", "20",
                  "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", target])
+    options = {"cwd": work} if uses_script else {}
+    if report:
+        report("Rendering video", 14, "Encoding the MP4.")
+        options["progress"] = lambda frames: report("Rendering video", min(98, 14 + round(84 * frames / output_frames)),
+                                                     "Encoding the MP4.")
     media(args, stop, "The video could not be rendered. Check the images and try again.",
-          timeout=900, **({"cwd": work} if uses_script else {}))
-    if not target.is_file() or target.stat().st_size < 1024:
+          timeout=max(180, 90 + duration * 8), **options)
+    if verify:
+        if report:
+            report("Rendering video", 99, "Checking that the video and soundtrack play correctly.")
+        verify(media, target, render_duration, output_width, output_height, stop)
+    elif not target.is_file() or target.stat().st_size < 1024:
         raise ValueError("The video encoder produced an empty file. Try different images.")
     return [target.name]

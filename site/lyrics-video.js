@@ -69,6 +69,11 @@ function selectedStyle() {
   };
 }
 
+function restoreStyle({ box, font_size, ...choices }) {
+  for (const [id, value] of Object.entries({ ...choices, size: font_size })) byId('video-lyric-' + id).value = value;
+  byId('video-lyric-box').checked = box;
+}
+
 async function prepareMarker(file) {
   const bitmap = await createImageBitmap(file);
   try {
@@ -89,7 +94,9 @@ async function prepareMarker(file) {
   throw new Error(tr('badMarker'));
 }
 
-export function bindLyricsVideo({ request, localizeRequestError, available = () => false, onChange = () => {} }) {
+export function bindLyricsVideo({ request, localizeRequestError, available = () => false, lrcAvailable = () => false,
+  lyricIsolation = () => false, lyricDrafts = () => false,
+  uploadedSoundtrack = () => null, draftScope = () => '', stageSoundtrack, onChange = () => {} }) {
   const section = byId('video-lyrics');
   const fields = byId('video-lyrics-fields');
   const enabled = byId('video-lyrics-enabled');
@@ -122,12 +129,25 @@ export function bindLyricsVideo({ request, localizeRequestError, available = () 
   const markerReset = byId('video-lyric-marker-reset');
   const overlay = byId('video-lyrics-overlay');
   const overlayLine = byId('video-lyrics-overlay-line');
+  const lrcFile = byId('video-lyrics-lrc-file');
+  const importLrc = byId('video-lyrics-import-lrc');
+  const savedTiming = byId('video-lyrics-use-timing');
+  const saveTiming = byId('video-lyrics-save-timing');
+  const granularity = byId('video-lyrics-granularity');
+  const isolate = byId('video-lyrics-isolate');
+  const updateRegion = byId('video-lyrics-detect-region');
+  const regionStart = byId('video-lyrics-partial-start');
+  const regionEnd = byId('video-lyrics-partial-end');
 
   let source = null;
   let inputKey = '';
   let active = false;
   let sequence = 0;
   let detectionJob = '';
+  let lastTimingJob = '';
+  let latestTiming;
+  let lookedUpKey;
+  let transferring = false;
   let detecting = false;
   let cancelling = false;
   let lines = [];
@@ -135,6 +155,7 @@ export function bindLyricsVideo({ request, localizeRequestError, available = () 
   let dirty = false;
   let estimatesOnly = false;
   let duration;
+  let legacyUnplaced = 0;
   let timedAgainstSavedVocal = false;
   let markerFile;
   let markerBlob;
@@ -152,6 +173,9 @@ export function bindLyricsVideo({ request, localizeRequestError, available = () 
   let editorWords = [];
   const drafts = new Map();
   const timingJobs = new Map();
+  const stagedAudio = new WeakMap();
+  const soundtrackKeys = new WeakMap();
+  let soundtrackSequence = 0;
 
   const notice = (message, error = false, showSetup = false) => {
     status.textContent = message || '';
@@ -166,7 +190,10 @@ export function bindLyricsVideo({ request, localizeRequestError, available = () 
     } else notice(localizeRequestError(error), true);
   };
   const soundtrackAvailable = () => Boolean(source || player.getAttribute('src'));
-  const automaticAvailable = () => Boolean(source?.jobId && source.hasVocals !== false);
+  const isFullMix = name => /^(?:unmastered-)?mix\.wav$/.test(name || '');
+  const automaticAvailable = () => Boolean(source?.jobId &&
+    (source.hasVocals === true || isFullMix(source.name) && lrcAvailable()) ||
+    lrcAvailable() && (source?.uploadId || uploadedSoundtrack()));
   const playerDuration = () => Number.isFinite(player.duration) && player.duration > 0 ? player.duration : null;
   const possibleDuration = () => source?.alternateSoundtrack ? playerDuration() || duration :
     duration || source?.duration || playerDuration();
@@ -177,20 +204,35 @@ export function bindLyricsVideo({ request, localizeRequestError, available = () 
       (!possibleDuration() || line.end <= possibleDuration() + .001));
   }
 
-  function problem() {
+  const intersects = (line, range) => Number.isFinite(line?.start) && Number.isFinite(line.end) &&
+    line.start < range.end && line.end > range.start;
+  const visibleLines = range => range ? lines.filter(line => !line.unplaced && intersects(line, range)) : lines;
+  const sortedLines = (range) => [...visibleLines(range)].sort((a, b) => a.start - b.start);
+
+  function timelineIssue({ saving = false, range = null } = {}) {
+    if (!range && legacyUnplaced) return tr('retimeUnplaced');
+    if (!lines.length) return range ? '' : tr('needsDraft');
+    if (source?.alternateSoundtrack && timedAgainstSavedVocal && duration && playerDuration() &&
+      Math.abs(playerDuration() - duration) > .25) return tr('soundtrackMismatch');
+    const cues = visibleLines(range);
+    if (!range && !saving && cues.some(line => line.unplaced)) return tr('placeLyrics');
+    const placed = cues.filter(line => !line.unplaced);
+    if (placed.some(line => !valid(line))) return tr('invalidTiming');
+    if (!textOkay(cues.map(line => line.text))) return tr('textLimit');
+    const sorted = placed.sort((a, b) => a.start - b.start);
+    if (sorted.some((line, i) => i && line.start + .001 < sorted[i - 1].end)) return tr('overlap');
+    return '';
+  }
+
+  const needsReview = (range) => !flag.checked && visibleLines(range).some(line => line.needs_review);
+
+  function problem(range = null) {
     if (!active || !enabled.checked) return '';
     if (detecting) return tr('stillDetecting');
     if (markerPending) return tr('readingMarker');
-    if (dirty) return tr('saveEdits');
-    if (!lines.length) return tr('needsDraft');
-    if (source?.alternateSoundtrack && timedAgainstSavedVocal && duration && playerDuration() &&
-      Math.abs(playerDuration() - duration) > .25) return tr('soundtrackMismatch');
-    if (lines.some(line => !valid(line))) return tr('invalidTiming');
-    if (!textOkay(lines.map(line => line.text))) return tr('textLimit');
-    const sorted = [...lines].sort((a, b) => a.start - b.start);
-    if (sorted.some((line, i) => i && line.start + .001 < sorted[i - 1].end)) return tr('overlap');
-    if (!flag.checked && lines.some(line => line.needs_review)) return tr('needsReview');
-    return '';
+    if (dirty && (!range || intersects(lines[selected], range) ||
+        intersects({ start: lineStart.valueAsNumber, end: lineEnd.valueAsNumber }, range))) return tr('saveEdits');
+    return timelineIssue({ range }) || (needsReview(range) ? tr('needsReview') : '');
   }
 
   function preview() {
@@ -198,12 +240,8 @@ export function bindLyricsVideo({ request, localizeRequestError, available = () 
       overlay.hidden = true;
       return;
     }
-    let time = player.currentTime;
-    let cue = lines.find(line => time >= line.start && time < line.end);
-    const showSelected = player.paused && lines[selected] && cue !== lines[selected];
-    if (showSelected) {
-      cue = lines[selected];
-    }
+    const time = player.currentTime;
+    const cue = lines.find(line => time >= line.start && time < line.end);
     if (!cue?.text) {
       overlay.hidden = true;
       return;
@@ -238,7 +276,6 @@ export function bindLyricsVideo({ request, localizeRequestError, available = () 
         }
       } else overlayLine.textContent = cue.text;
     }
-    if (showSelected) time = previewWords.find(word => word.end > word.start)?.start ?? cue.start;
     overlayLine.style.opacity = effect === 'fade' && !player.paused ?
       String(bounded(Math.min(time - cue.start, cue.end - time) / .18, 0, 1)) : '1';
     if (!paintedWords.length) return;
@@ -293,17 +330,36 @@ export function bindLyricsVideo({ request, localizeRequestError, available = () 
     fields.hidden = !enabled.checked;
     const optedIn = enabled.checked;
     const canAuto = automaticAvailable();
+    byId('video-lyrics-isolate-field').hidden = !lyricIsolation() || !canAuto ||
+      Boolean(source?.jobId && !isFullMix(source.name));
+    isolate.disabled = detecting || transferring;
     byId('video-lyrics-paste-hint').hidden = !canAuto;
-    byId('video-lyrics-help').textContent = canAuto ? tr('guide') :
+    byId('video-lyrics-help').textContent = canAuto ? tr(source?.hasVocals ? 'guide' : 'fullMix') :
       tr(soundtrackAvailable() ? 'noVocals' : 'chooseTrack');
     byId('video-lyrics-language-field').hidden = !canAuto;
     generate.hidden = !canAuto;
-    generate.disabled = detecting || dirty;
+    generate.disabled = detecting || dirty || transferring;
     manual.disabled = !soundtrackAvailable() || detecting || dirty;
     cancel.hidden = !detectionJob;
     cancel.disabled = cancelling;
     byId('video-lyrics-progress-wrap').hidden = !detecting;
     review.hidden = !lines.length;
+    const canTransfer = Boolean(lrcAvailable());
+    const locked = detecting || dirty || transferring;
+    byId('video-lyrics-file-actions').hidden = !canTransfer;
+    importLrc.disabled = locked || !soundtrackAvailable();
+    savedTiming.hidden = !(latestTiming || source?.hasTiming && !source.alternateSoundtrack);
+    savedTiming.disabled = locked;
+    byId('video-lyrics-sync-options').hidden = !canTransfer || !(canAuto || lines.length);
+    byId('video-lyrics-partial').hidden = !lastTimingJob || !canAuto || Boolean(source?.alternateSoundtrack);
+    updateRegion.disabled = locked;
+    byId('video-lyrics-export').hidden = !canTransfer;
+    const cannotSave = locked || !possibleDuration() || Boolean(timelineIssue());
+    saveTiming.hidden = !lyricDrafts();
+    saveTiming.disabled = locked || !possibleDuration() || Boolean(timelineIssue({ saving: true }));
+    for (const id of ['video-lyrics-download-lrc', 'video-lyrics-download-json']) {
+      byId(id).disabled = cannotSave || needsReview();
+    }
     const estimated = lines.filter(line => line.needs_review).length;
     byId('video-lyrics-accept-field').hidden = !estimated;
     filter.hidden = !estimated;
@@ -370,7 +426,7 @@ export function bindLyricsVideo({ request, localizeRequestError, available = () 
       button.type = 'button';
       button.dataset.index = String(i);
       button.setAttribute('aria-pressed', String(i === selected));
-      for (const [value, className] of [[timeLabel(line.start), 'lyric-cue-time'],
+      for (const [value, className] of [[line.unplaced ? tr('unplaced') : timeLabel(line.start), 'lyric-cue-time'],
         [line.text || tr('untitledLine'), 'lyric-cue-text'], [line.needs_review ? tr('estimate') : '', 'lyric-review-badge']]) {
         if (!value) continue;
         const part = document.createElement('span');
@@ -390,14 +446,27 @@ export function bindLyricsVideo({ request, localizeRequestError, available = () 
   }
 
   function applyDraft(draft, detected = false) {
-    if (!Array.isArray(draft.lines) || !draft.lines.length) throw new Error(tr('noLyrics'));
-    lines = draft.lines;
+    const unplaced = Array.isArray(draft.unplaced) ? draft.unplaced : [];
+    if (!Array.isArray(draft.lines) || !draft.lines.length && !unplaced.length && !draft.instrumental_region) {
+      throw new Error(tr('noLyrics'));
+    }
+    legacyUnplaced = Math.max(0, (draft.unplaced_lines || 0) - unplaced.length);
+    lines = [...draft.lines.map(line => ({ ...line })), ...unplaced.map(line => ({
+      ...line, start: null, end: null, words: [], needs_review: true, unplaced: true,
+    }))];
     duration = draft.duration;
+    if (['line_level', 'word_level'].includes(draft.granularity)) granularity.value = draft.granularity;
+    if (draft.language && [...language.options].some(option => option.value === draft.language)) language.value = draft.language;
+    if (draft.style) {
+      restoreStyle(draft.style);
+      paintAppearance();
+    }
     timedAgainstSavedVocal = detected;
     estimatesOnly = false;
     flag.checked = false;
     previewCue = undefined;
-    select(Math.max(0, lines.findIndex(line => line.needs_review)));
+    const firstUnplaced = lines.findIndex(line => line.unplaced);
+    select(firstUnplaced >= 0 ? firstUnplaced : Math.max(0, lines.findIndex(line => line.needs_review)));
   }
 
   const rawLines = () => lyrics.value.split(/\r?\n/u).map(line => line.trim()).filter(Boolean);
@@ -434,7 +503,9 @@ export function bindLyricsVideo({ request, localizeRequestError, available = () 
         detectionError(error);
       } else {
         applyDraft(job, true);
-        notice(tr('draftReady'));
+        lastTimingJob = job.id;
+        if (!source?.alternateSoundtrack) latestTiming = { saved: job.id };
+        notice(tr(job.instrumental_region && !job.lines.length ? 'instrumentalReady' : 'draftReady'));
       }
     } catch (error) {
       if (token === sequence) {
@@ -450,19 +521,164 @@ export function bindLyricsVideo({ request, localizeRequestError, available = () 
     }
   }
 
-  generate.addEventListener('click', () => {
+  function audioTarget(selected, file) {
+    if (selected?.jobId && !selected.alternateSoundtrack) return { job_id: selected.jobId, name: selected.name };
+    const uploadId = selected?.uploadId || (file && stagedAudio.get(file));
+    return uploadId ? { upload_id: uploadId } : undefined;
+  }
+
+  async function stageTimingAudio(file) {
+    if (!file) throw new Error(tr('chooseTrack'));
+    const identifier = stagedAudio.get(file) || await stageSoundtrack(file);
+    stagedAudio.set(file, identifier);
+    return { upload_id: identifier };
+  }
+
+  function startDetection(region) {
     if (detecting || !automaticAvailable()) return;
     if (!textOkay(rawLines())) {
       notice(tr('textLimit'), true);
       lyrics.focus();
       return;
     }
-    const record = { key: inputKey, started: request('/lyric-timing', { method: 'POST',
-      body: { job_id: source.jobId, name: source.name, lyrics: lyrics.value, language: language.value },
-    }) };
+    const selected = source;
+    const audio = uploadedSoundtrack();
+    const body = { lyrics: lyrics.value, language: language.value };
+    if (lrcAvailable()) body.granularity = granularity.value;
+    if (!byId('video-lyrics-isolate-field').hidden && isolate.checked) body.isolate = true;
+    if (region) {
+      body.previous_job = lastTimingJob;
+      body.region = region;
+    }
+    const record = { key: inputKey, started: (async () => {
+      Object.assign(body, selected?.jobId ? { job_id: selected.jobId, name: selected.name } :
+        audioTarget(selected, audio) || await stageTimingAudio(audio));
+      return request('/lyric-timing', { method: 'POST', body });
+    })() };
     timingJobs.set(inputKey, record);
     void monitorTiming(record);
+  }
+
+  generate.addEventListener('click', () => startDetection());
+  updateRegion.addEventListener('click', () => {
+    const start = Number(regionStart.value);
+    const end = Number(regionEnd.value);
+    if (!regionStart.value || !regionEnd.value || start < 0 || end <= start || end > (possibleDuration() || 600)) {
+      notice(tr('invalidTiming'), true);
+      regionStart.focus();
+      return;
+    }
+    startDetection({ start_time: start, end_time: end });
   });
+
+  async function transferTiming(action) {
+    if (transferring || detecting || dirty) return;
+    const key = inputKey;
+    const token = sequence;
+    transferring = true;
+    paintControls();
+    try {
+      const result = await action();
+      if (inputKey !== key || token !== sequence || !active || !result) return;
+      if (result.lines) {
+        applyDraft(result, Boolean(result.saved));
+        lastTimingJob = result.saved || '';
+        lyrics.value = result.lines.map(line => line.text).join('\n');
+        notice(tr(result.inherited ? 'inheritedTiming' : result.edited ? 'timingSaved' : 'lrcReady'));
+      }
+    } catch (error) {
+      if (inputKey === key && token === sequence && active) notice(localizeRequestError(error) || tr('failed'), true);
+    } finally {
+      transferring = false;
+      if (active) paintControls();
+    }
+  }
+
+  importLrc.addEventListener('click', () => lrcFile.click());
+  lrcFile.addEventListener('change', () => {
+    const file = lrcFile.files[0];
+    lrcFile.value = '';
+    if (!file) return;
+    if (file.size > 240000) return notice(tr('lrcTooLarge'), true);
+    void transferTiming(async () => {
+      const length = playerDuration() || source?.duration;
+      return request('/lyric-timing/import', { method: 'POST',
+        body: { text: await file.text(), ...(length && { duration: length }) } });
+    });
+  });
+  function loadSavedTiming() {
+    const saved = latestTiming;
+    const id = saved?.saved || source?.jobId;
+    if (!id) return;
+    void transferTiming(async () => {
+      const draft = saved?.lines ? saved : await request(`/jobs/${encodeURIComponent(id)}/assets/lyrics-timing.json`);
+      return { ...draft, saved: id };
+    });
+  }
+
+  savedTiming.addEventListener('click', loadSavedTiming);
+  saveTiming.addEventListener('click', () => {
+    const choice = source;
+    const file = uploadedSoundtrack();
+    const unplaced = lines.filter(line => line.unplaced).map(({ text, section }) => ({
+      text, ...(section && { section }),
+    }));
+    const timeline = { lines: sortedLines().filter(line => !line.unplaced), style: selectedStyle(),
+      granularity: granularity.value, language: language.value, accept_estimates: flag.checked,
+      ...(unplaced.length && { unplaced }) };
+    const token = sequence;
+    void transferTiming(async () => {
+      const target = audioTarget(choice, file) || await stageTimingAudio(file);
+      const saved = await request('/lyric-timing/saved', { method: 'POST', body: { ...target, ...timeline } });
+      if (token === sequence) latestTiming = saved;
+      return { ...saved, edited: true };
+    });
+  });
+
+  async function discoverSavedTiming(openSaved = false) {
+    if (!active || !inputKey || lookedUpKey === inputKey) return;
+    const choice = source;
+    const target = audioTarget(choice, uploadedSoundtrack());
+    if (!target) return;
+    lookedUpKey = inputKey;
+    const token = sequence;
+    try {
+      if (choice?.timingJobId) {
+        latestTiming = { saved: choice.timingJobId };
+      } else if (lyricDrafts()) {
+        const discovered = await request('/lyric-timing/saved?' + new URLSearchParams(target));
+        if (token !== sequence || !active) return;
+        if (discovered.found) latestTiming = discovered;
+        if (!lyrics.value.trim() && typeof discovered.lyrics === 'string') lyrics.value = discovered.lyrics;
+        if (language.value === 'auto' && [...language.options].some(option => option.value === discovered.language)) {
+          language.value = discovered.language;
+        }
+      }
+      if (token !== sequence || !active) return;
+      paintControls();
+      if (openSaved && !lines.length && !dirty && !detecting && (latestTiming || choice?.hasTiming)) loadSavedTiming();
+    } catch {
+      if (token === sequence) lookedUpKey = undefined;
+    }
+  }
+
+  function exportTiming(format) {
+    void transferTiming(async () => {
+      const result = await request('/lyric-timing/export', { method: 'POST',
+        body: { lines: sortedLines(), duration: possibleDuration(), granularity: granularity.value,
+          ...(flag.checked && { accept_estimates: true }) } });
+      const json = format === 'json';
+      const contents = json ? JSON.stringify(result.timestamps, null, 2) + '\n' : result.lrc;
+      const url = URL.createObjectURL(new Blob([contents], { type: json ? 'application/json' : 'text/plain;charset=utf-8' }));
+      const download = document.createElement('a');
+      download.href = url;
+      download.download = json ? 'lyric-timestamps.json' : 'lyrics.lrc';
+      download.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    });
+  }
+  byId('video-lyrics-download-lrc').addEventListener('click', () => exportTiming('lrc'));
+  byId('video-lyrics-download-json').addEventListener('click', () => exportTiming('json'));
 
   cancel.addEventListener('click', async () => {
     if (!detectionJob || cancelling) return;
@@ -529,6 +745,7 @@ export function bindLyricsVideo({ request, localizeRequestError, available = () 
     const start = lineStart.valueAsNumber;
     const end = lineEnd.valueAsNumber;
     const updated = { text, start, end, words: retimeWords(previous, text, start, end), needs_review: false };
+    if (previous.section) updated.section = previous.section;
     if (lineEffect.value) updated.effect = lineEffect.value;
     if (!valid(updated)) {
       notice(tr('invalidTiming'), true);
@@ -633,41 +850,73 @@ export function bindLyricsVideo({ request, localizeRequestError, available = () 
   enabled.addEventListener('change', () => {
     player.preload = enabled.checked ? 'metadata' : 'none';
     paintControls();
-    if (enabled.checked && !player.paused && frame == null) tick();
+    if (enabled.checked) {
+      void discoverSavedTiming();
+      if (!player.paused && frame == null) tick();
+    }
   });
 
   function rememberDraft() {
     if (!inputKey) return;
     drafts.delete(inputKey);
     drafts.set(inputKey, {
-      lines, duration, timedAgainstSavedVocal, selected, accepted: flag.checked, text: lyrics.value, language: language.value,
+      lines, duration, legacyUnplaced, timedAgainstSavedVocal, selected, accepted: flag.checked,
+      text: lyrics.value, language: language.value,
       enabled: enabled.checked, open: section.open, style: selectedStyle(), look: byId('video-lyric-look').open,
+      lastTimingJob, latestTiming, granularity: granularity.value, markerFile, markerBlob,
       editing: dirty ? [lineText.value, lineStart.value, lineEnd.value, lineEffect.value] : null,
     });
     if (drafts.size > 8) drafts.delete(drafts.keys().next().value);
   }
 
   function rememberedSource(next) {
-    if (next) return `${next.jobId}/${next.name}${next.alternateSoundtrack ? `/${player.getAttribute('src') || ''}` : ''}`;
-    return player.getAttribute('src') || '';
+    const revision = next?.timingJobId ? `/timing/${next.timingJobId}` : '';
+    if (next?.uploadId) return `upload/${next.uploadId}${revision}`;
+    const file = uploadedSoundtrack();
+    if (file && (!next || next.alternateSoundtrack)) {
+      if (!soundtrackKeys.has(file)) soundtrackKeys.set(file, ++soundtrackSequence);
+      const local = `file/${soundtrackKeys.get(file)}`;
+      return next ? `${next.jobId}/${next.name}${revision}/${local}` : local;
+    }
+    if (next) return `${next.jobId}/${next.name}${revision}`;
+    return player.getAttribute('src') || `draft/${draftScope()}`;
   }
 
-  function setSource(next) {
+  function setSource(next, openSaved = false) {
     if (!active) return;
     source = next;
     const key = rememberedSource(next);
     if (key !== inputKey) {
+      const pendingText = inputKey.startsWith('draft/') ? lyrics.value : '';
       rememberDraft();
       inputKey = key;
       sequence += 1;
+      lookedUpKey = undefined;
       detectionJob = '';
       detecting = cancelling = false;
       const saved = drafts.get(key);
+      lastTimingJob = saved?.lastTimingJob || '';
+      latestTiming = saved?.latestTiming;
+      granularity.value = saved?.granularity || 'word_level';
+      regionStart.value = regionEnd.value = '';
       lines = saved?.lines || [];
       duration = saved?.duration;
+      legacyUnplaced = saved?.legacyUnplaced || 0;
       timedAgainstSavedVocal = saved?.timedAgainstSavedVocal ?? false;
-      lyrics.value = saved?.text ?? '';
-      language.value = saved?.language ?? 'auto';
+      lyrics.value = saved?.text ?? (pendingText || next?.lyrics || '');
+      const nextLanguage = saved?.language || next?.language;
+      language.value = [...language.options].some(option => option.value === nextLanguage) ? nextLanguage : 'auto';
+      markerSequence += 1;
+      markerPending = false;
+      marker.value = '';
+      if (markerUrl) URL.revokeObjectURL(markerUrl);
+      markerFile = saved?.markerFile;
+      markerBlob = saved?.markerBlob;
+      markerUrl = markerBlob ? URL.createObjectURL(markerBlob) : undefined;
+      if (saved?.style) {
+        restoreStyle(saved.style);
+        paintAppearance();
+      }
       flag.checked = saved?.accepted ?? false;
       estimatesOnly = false;
       previewCue = undefined;
@@ -680,6 +929,7 @@ export function bindLyricsVideo({ request, localizeRequestError, available = () 
       }
       const record = timingJobs.get(inputKey);
       if (record) void monitorTiming(record);
+      else if (enabled.checked) void discoverSavedTiming(openSaved);
     } else paintControls();
   }
 
@@ -688,18 +938,13 @@ export function bindLyricsVideo({ request, localizeRequestError, available = () 
       active = Boolean(available());
       section.hidden = !active;
       const saved = drafts.get(rememberedSource(next));
-      section.open = Boolean(saved?.open);
-      enabled.checked = Boolean(saved?.enabled);
+      section.open = Boolean(saved?.open || next?.lyricFocus);
+      enabled.checked = Boolean(saved?.enabled || next?.lyricFocus);
       byId('video-lyric-look').open = Boolean(saved?.look);
-      if (saved?.style) {
-        const { box, font_size, ...choices } = saved.style;
-        for (const [id, value] of Object.entries({ ...choices, size: font_size })) byId('video-lyric-' + id).value = value;
-        byId('video-lyric-box').checked = box;
-      }
       paintAppearance();
       if (active) {
         player.preload = enabled.checked ? 'metadata' : 'none';
-        setSource(next);
+        setSource(next, Boolean(next?.lyricFocus));
       }
     },
     close() {
@@ -707,6 +952,8 @@ export function bindLyricsVideo({ request, localizeRequestError, available = () 
       sequence += 1;
       active = detecting = cancelling = false;
       detectionJob = '';
+      lastTimingJob = '';
+      latestTiming = lookedUpKey = undefined;
       inputKey = '';
       enabled.checked = flag.checked = false;
       source = null;
@@ -715,21 +962,30 @@ export function bindLyricsVideo({ request, localizeRequestError, available = () 
       timedAgainstSavedVocal = false;
       selected = -1;
       marker.value = '';
+      markerSequence += 1;
+      markerPending = false;
+      if (markerUrl) URL.revokeObjectURL(markerUrl);
+      markerFile = markerBlob = markerUrl = undefined;
       player.preload = 'none';
       cancelAnimationFrame(frame);
       frame = undefined;
       overlay.hidden = true;
     },
     setSource,
+    discardDraft() {
+      drafts.delete(inputKey);
+      inputKey = '';
+    },
     issue: problem,
     preview,
-    async appendTo(body) {
+    async appendTo(body, range = null) {
       if (!active || !enabled.checked) return;
-      const issue = problem();
+      const issue = problem(range);
       if (issue) throw new Error(issue);
       const style = selectedStyle();
-      const cues = [...lines].sort((a, b) => a.start - b.start).map(({ needs_review, ...line }) => line);
-      body.append('lyrics', JSON.stringify({ lines: cues, style }));
+      const cues = sortedLines(range);
+      if (!cues.length) return;
+      body.append('lyrics', JSON.stringify({ lines: cues, style, accept_estimates: flag.checked }));
       if (markerBlob && (style.effect === 'karaoke' || cues.some(cue => cue.effect === 'karaoke'))) {
         body.append('lyric_marker', markerBlob, 'karaoke-marker.png');
       }

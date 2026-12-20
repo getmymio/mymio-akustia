@@ -1,5 +1,5 @@
 import { t } from './locale.js';
-import { DEFAULT_RESTORATION } from './workflows.js';
+import { DEFAULT_RESTORATION, SINGER_ENGINE } from './workflows.js';
 
 export function bindSplitRerun({ getCatalog, renderRestorationChoice, openSetup, request, localizeRequestError, refresh }) {
   const get = id => document.getElementById('split-rerun' + (id ? '-' + id : ''));
@@ -31,6 +31,7 @@ export function bindSplitRerun({ getCatalog, renderRestorationChoice, openSetup,
   settings.append(analysis);
   let job;
   let busy = false;
+  const required = () => [SINGER_ENGINE, ...(start.value === 'restoration' && restore.checked ? [style.value] : [])];
 
   function update() {
     const catalog = getCatalog();
@@ -40,15 +41,14 @@ export function bindSplitRerun({ getCatalog, renderRestorationChoice, openSetup,
     get('style-field').hidden = get('style-help').hidden = !choosingRestoration;
     getAnalysis('clustering-field').hidden = count.value !== '0';
     if (choosingRestoration) renderRestorationChoice(style, get('style-help'), catalog, style.value);
-    const prepared = catalog?.engines?.['singer-split']?.ready &&
-      (!choosingRestoration || catalog?.engines?.[style.value]?.ready);
-    submit.disabled = busy || !prepared;
+    const prepared = required().every(id => catalog?.engines?.[id]?.ready);
+    submit.disabled = busy || !prepared || catalog?.restart_required;
     setup.hidden = !!prepared || busy;
   }
 
-  setup.addEventListener('click', () => {
-    dialog.close();
-    openSetup();
+  setup.addEventListener('click', () => openSetup(required()));
+  document.getElementById('setup').addEventListener('close', () => {
+    if (dialog.open) update();
   });
   form.addEventListener('change', update);
   form.addEventListener('submit', async event => {

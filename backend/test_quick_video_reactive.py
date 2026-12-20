@@ -6,16 +6,53 @@ from tempfile import TemporaryDirectory
 from threading import Event
 import unittest
 from unittest.mock import patch
-import wave
 
 from backend import quick_video
-from backend.quick_video_reactive import AudioFrames, BANDS, WAVEFORM_POINTS, write_visualizer
+from backend.quick_video_reactive import AudioFrames, BANDS, WAVEFORM_POINTS, analyze, write_visualizer
 
 
 FFMPEG = shutil.which("ffmpeg") or os.environ.get("AKUSTIA_TEST_FFMPEG")
 
 
 class ReactiveVideoTests(unittest.TestCase):
+    def test_video_crop_rejects_out_of_frame_and_subminimum_regions(self):
+        region = {"x": .025, "y": .175, "width": .50, "height": .25}
+        self.assertIsNone(quick_video.normalize_crop({"x": 0, "y": 0, "width": 1, "height": 1}))
+        self.assertEqual(quick_video.crop_pixels(region, 1080, 1920), (28, 336, 540, 480))
+        centered = {"x": .25, "y": .25, "width": .50, "height": .50}
+        self.assertEqual(quick_video.crop_pixels(centered, 320, 180), (80, 46, 160, 90))
+        self.assertEqual(quick_video.crop_pixels(quick_video.normalize_crop({**region, "x": .950000001, "width": .05}),
+                                                 1080, 1920), (1026, 336, 54, 480))
+        for invalid in ({**region, "x": .52}, {**region, "width": .04}, {**region, "y": float("nan")},
+                        {**region, "height": True}, {**region, "unit": "fraction"}):
+            with self.subTest(rectangle=invalid), self.assertRaises(ValueError):
+                quick_video.normalize_crop(invalid)
+
+    def test_video_clock_covers_the_audio_and_uses_the_same_card_and_transition_boundaries(self):
+        plan = quick_video.timeline(1.02, 2, "cards", "dissolve")
+        self.assertGreaterEqual(plan["total_frames"] / plan["fps"], 1.02)
+        self.assertEqual(plan["content_start"], 4 * plan["card_frames"])
+        self.assertEqual(plan["content_end"], plan["total_frames"] - plan["card_frames"])
+        self.assertEqual(plan["edges"][-1], plan["content_end"] - plan["content_start"])
+        self.assertGreater(plan["overlap_frames"], 0)
+
+    def test_stereo_phase_and_one_sided_sound_do_not_cancel_the_visualizer(self):
+        import numpy as np
+        import soundfile as sf
+
+        work = Path(self.enterContext(TemporaryDirectory()))
+        rate = 48_000
+        wave = .6 * np.sin(2 * np.pi * 440 * np.arange(rate) / rate)
+        for name, other in (("in-phase", wave), ("inverse", -wave), ("one-sided", np.zeros(rate))):
+            with self.subTest(sound=name):
+                source = work / (name + ".wav")
+                sf.write(source, np.column_stack((wave, other)), rate, subtype="FLOAT")
+                result = analyze(source, 24, 24, "bars", Event())
+                self.assertGreater(result.power[-1], .9)
+                self.assertGreater(max(result.bands[-1]), .7)
+                waveform = analyze(source, 24, 24, "waveform", Event())
+                self.assertGreater(np.ptp(waveform.waveform[-1]), 1)
+
     def test_visualization_without_artwork_requires_a_color_and_active_effect(self):
         args = ("artwork", "top-left", "cut", [])
         for palette in ("spectrum", "aurora", "ember"):
@@ -47,9 +84,35 @@ class ReactiveVideoTests(unittest.TestCase):
                 self.assertIn(r"\1c&He98538&\1a&H77&", shapes[1])
                 self.assertIn(r"\1c&H5e79ff&\1a&H00&", shapes[-1])
 
+    def test_soundtrack_analysis_preserves_quiet_samples_and_cancels_cleanly(self):
+        import numpy as np
+        import soundfile as sf
+
+        work = Path(self.enterContext(TemporaryDirectory()))
+        new, old, lossless = work / "new.wav", work / "old.wav", work / "reference.flac"
+        samples = (32 / 2**23) * np.sin(2 * np.pi * 440 * np.arange(48_000) / 48_000)
+        stereo = np.column_stack((samples, samples))
+        sf.write(new, stereo, 48_000, format="WAVEX", subtype="PCM_24")
+        sf.write(old, stereo, 48_000, subtype="PCM_16")
+        sf.write(lossless, sf.read(new, dtype="int32")[0], 48_000, subtype="PCM_24")
+        precise = analyze(new, 24, 24, "waveform", Event())
+        legacy = analyze(old, 24, 24, "waveform", Event())
+        self.assertEqual(len(precise.power), len(legacy.power))
+        visible = precise.waveform[-1]
+        self.assertGreater(np.ptp(visible), 0)
+        self.assertLess(np.max(np.abs(visible)), 2.8 / 2**15)
+        np.testing.assert_array_equal(visible, analyze(lossless, 24, 24, "waveform", Event()).waveform[-1])
+        self.assertFalse(np.array_equal(visible, legacy.waveform[-1]))
+
+        stop = Event()
+        stop.set()
+        with self.assertRaises(InterruptedError):
+            analyze(new, 24, 24, "bars", stop)
+
     @unittest.skipUnless(FFMPEG, "requires FFmpeg")
     def test_audio_drives_the_artwork_and_each_visualizer_without_changing_the_track(self):
         import numpy as np
+        import soundfile as sf
 
         work = Path(self.enterContext(TemporaryDirectory(prefix="Akustia audio video "))).resolve()
         (work / "out").mkdir()
@@ -61,9 +124,7 @@ class ReactiveVideoTests(unittest.TestCase):
                    for amplitude, frequency in ((.31, 440), (.14, 110), (.12, 1150), (.08, 4200)))
         samples = np.where((seconds >= .66) & (seconds < 1.52), tone, 0)
         stereo = np.column_stack((samples, samples))
-        with wave.open(str(source), "wb") as writer:
-            writer.setparams((2, 2, 48_000, 0, "NONE", "not compressed"))
-            writer.writeframes((stereo * 32767).astype("<i2").tobytes())
+        sf.write(source, stereo, 48_000, format="WAVEX", subtype="PCM_24")
 
         def run(*arguments, cwd=None, timeout=25):
             result = subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-y", *map(str, arguments)],
